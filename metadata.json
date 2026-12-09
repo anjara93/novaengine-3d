@@ -1,0 +1,8 @@
+{
+  "name": "NovaEngine 3D",
+  "description": "Web 3D game engine and scene editor with hierarchy, terrain sculpting, FBX/OBJ import, Physics Box & Mesh Colliders, live Play mode, and HTML5/PC export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

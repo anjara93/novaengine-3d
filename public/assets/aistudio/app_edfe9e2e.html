@@ -1,0 +1,2661 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NovaEngine 3D — Web Game Engine (Unity-like)</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.173.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.173.0/examples/jsm/"
+    }
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg-dark: #1e1e1e;
+      --bg-panel: #282828;
+      --bg-header: #323232;
+      --bg-input: #1b1b1b;
+      --border: #3d3d3d;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --play-green: #22c55e;
+      --stop-red: #ef4444;
+      --text: #e4e4e7;
+      --text-muted: #9ca3af;
+      --selection: #2c5d87;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', Inter, system-ui, sans-serif;
+      background: var(--bg-dark);
+      color: var(--text);
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      font-size: 12px;
+      user-select: none;
+    }
+
+    /* TOP TOOLBAR */
+    .toolbar {
+      height: 44px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      gap: 8px;
+      flex-shrink: 0;
+      overflow-x: auto;
+    }
+
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.5px;
+      color: #60a5fa;
+      margin-right: 6px;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .btn {
+      background: #3a3a3a;
+      color: var(--text);
+      border: 1px solid #4a4a4a;
+      border-radius: 4px;
+      padding: 5px 8px;
+      cursor: pointer;
+      font-size: 11.5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 0.15s, border-color 0.15s;
+      white-space: nowrap;
+    }
+    .btn:hover { background: #4a4a4a; }
+    .btn.active { background: var(--accent); border-color: #60a5fa; color: #fff; }
+    .btn-primary { background: var(--accent); border-color: #60a5fa; color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-export { background: #4c1d95; border-color: #8b5cf6; color: #ede9fe; font-weight: 600; }
+    .btn-export:hover { background: #5b21b6; }
+
+    .btn-run {
+      background: #1f3a29;
+      border: 1px solid var(--play-green);
+      color: #86efac;
+      font-weight: 600;
+      padding: 6px 16px;
+      font-size: 12px;
+    }
+    .btn-run:hover { background: #264d35; }
+    .btn-run.running {
+      background: #451a1a;
+      border-color: var(--stop-red);
+      color: #fca5a5;
+    }
+    .btn-run.running:hover { background: #5c2222; }
+
+    .divider {
+      width: 1px;
+      height: 22px;
+      background: var(--border);
+      margin: 0 3px;
+    }
+
+    /* MAIN WORKSPACE */
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .panel-header {
+      height: 28px;
+      background: var(--bg-header);
+      border-bottom: 1px solid var(--border);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: #d4d4d8;
+      flex-shrink: 0;
+    }
+
+    .panel-content {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    /* LEFT: HIERARCHY */
+    .hierarchy-panel {
+      width: 240px;
+      border-right: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .tree-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 5px 8px;
+      border-radius: 4px;
+      cursor: pointer;
+      margin-bottom: 2px;
+      gap: 6px;
+    }
+    .tree-item:hover { background: #333; }
+    .tree-item.selected { background: var(--selection); color: #fff; }
+    .tree-item-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .badge {
+      font-size: 9px;
+      padding: 1px 4px;
+      border-radius: 3px;
+      background: #3f3f46;
+      color: #d4d4d8;
+      flex-shrink: 0;
+    }
+    .icon-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 3px;
+      font-size: 11px;
+    }
+    .icon-btn:hover { color: #fff; background: rgba(255,255,255,0.1); }
+
+    /* CENTER: VIEWPORT + BOTTOM */
+    .center-column {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .viewport-wrapper {
+      flex: 1;
+      position: relative;
+      background: #111;
+      overflow: hidden;
+      min-height: 200px;
+    }
+
+    #viewport-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      outline: none;
+    }
+
+    .viewport-overlay-top {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      display: flex;
+      gap: 8px;
+      pointer-events: none;
+      flex-wrap: wrap;
+    }
+
+    .mode-pill {
+      background: rgba(24, 24, 27, 0.85);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      backdrop-filter: blur(4px);
+    }
+    .mode-pill.play { border-color: var(--play-green); color: #86efac; }
+    .mode-pill.hand { border-color: #60a5fa; color: #93c5fd; }
+
+    .viewport-shortcuts-hint {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(24, 24, 27, 0.72);
+      border: 1px solid var(--border);
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 10.5px;
+      color: #a1a1aa;
+      pointer-events: none;
+    }
+
+    .play-hud {
+      position: absolute;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      display: none;
+      align-items: center;
+      gap: 12px;
+      pointer-events: none;
+      white-space: nowrap;
+    }
+    .play-hud.visible { display: flex; }
+
+    .cam-pip-label {
+      position: absolute;
+      bottom: 148px;
+      right: 12px;
+      background: rgba(0, 0, 0, 0.75);
+      border: 1px solid var(--border);
+      border-bottom: none;
+      padding: 2px 8px;
+      font-size: 10px;
+      color: #93c5fd;
+      border-radius: 4px 4px 0 0;
+      display: none;
+      pointer-events: none;
+    }
+
+    .drop-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(59, 130, 246, 0.2);
+      border: 3px dashed #60a5fa;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      font-size: 18px;
+      font-weight: 700;
+      color: #fff;
+      z-index: 20;
+      pointer-events: none;
+    }
+    .drop-overlay.active { display: flex; }
+
+    /* BOTTOM PANEL: ASSETS / CONSOLE */
+    .bottom-panel {
+      height: 185px;
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .tabs { display: flex; gap: 4px; }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 4px 10px;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      border-bottom: 2px solid transparent;
+    }
+    .tab-btn.active { color: #fff; border-bottom-color: var(--accent); }
+
+    .assets-grid { display: flex; flex-wrap: wrap; gap: 10px; }
+
+    .asset-card {
+      width: 96px;
+      background: #222;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .asset-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .asset-thumb {
+      width: 58px;
+      height: 58px;
+      border-radius: 4px;
+      background: #161616;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      font-size: 22px;
+    }
+    .asset-thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .asset-name {
+      font-size: 10.5px;
+      text-align: center;
+      width: 100%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .console-list {
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-entry { padding: 3px 6px; border-radius: 3px; background: #1f1f1f; }
+    .log-entry.warn { color: #fcd34d; }
+    .log-entry.err { color: #fca5a5; }
+    .log-entry.ok { color: #86efac; }
+
+    /* RIGHT: INSPECTOR */
+    .inspector-panel {
+      width: 300px;
+      border-left: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .section {
+      background: #222;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      margin-bottom: 10px;
+      overflow: hidden;
+    }
+    .section-title {
+      background: #2f2f2f;
+      padding: 6px 10px;
+      font-weight: 600;
+      font-size: 11px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .section-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 8px; }
+
+    .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .field-label { color: var(--text-muted); font-size: 11px; min-width: 75px; }
+
+    .vec3-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; flex: 1; }
+    .vec-input-wrap {
+      display: flex;
+      align-items: center;
+      background: var(--bg-input);
+      border: 1px solid #3f3f46;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .vec-axis { padding: 3px 5px; font-size: 10px; font-weight: 700; background: #27272a; }
+    .axis-x { color: #f87171; }
+    .axis-y { color: #4ade80; }
+    .axis-z { color: #60a5fa; }
+
+    input[type="number"], input[type="text"], select {
+      width: 100%;
+      background: var(--bg-input);
+      color: var(--text);
+      border: 1px solid #3f3f46;
+      border-radius: 3px;
+      padding: 4px 6px;
+      font-size: 11px;
+      outline: none;
+    }
+    .vec-input-wrap input[type="number"] { border: none; padding: 3px 4px; }
+    input[type="number"]:focus, input[type="text"]:focus, select:focus { border-color: var(--accent); }
+    input[type="color"] {
+      width: 44px; height: 24px; border: 1px solid #444; background: transparent; cursor: pointer; border-radius: 3px;
+    }
+    input[type="range"] { flex: 1; accent-color: var(--accent); }
+
+    .btn-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+    .btn-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+
+    .empty-state {
+      color: var(--text-muted);
+      text-align: center;
+      margin-top: 30px;
+      line-height: 1.6;
+    }
+
+    /* EXPORT MODAL */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 100;
+      backdrop-filter: blur(3px);
+    }
+    .modal-backdrop.open { display: flex; }
+
+    .modal-card {
+      width: 520px;
+      max-width: 94vw;
+      background: #252528;
+      border: 1px solid #4a4a52;
+      border-radius: 8px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+      overflow: hidden;
+    }
+    .modal-header {
+      background: #303036;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 13px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-body {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .export-option {
+      background: #1e1e22;
+      border: 1px solid #3f3f46;
+      border-radius: 6px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .export-option h4 {
+      font-size: 12.5px;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .export-option p {
+      color: var(--text-muted);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    ::-webkit-scrollbar { width: 7px; height: 7px; }
+    ::-webkit-scrollbar-track { background: #1c1c1c; }
+    ::-webkit-scrollbar-thumb { background: #444; border-radius: 4px; }
+  </style>
+</head>
+<body>
+
+  <!-- TOP TOOLBAR -->
+  <header class="toolbar">
+    <div class="toolbar-group">
+      <div class="brand">⚡ NOVA ENGINE</div>
+
+      <button class="btn" id="btn-mode-hand" title="Navigation Main / Pan (Q)">✋ Main</button>
+      <button class="btn active" id="btn-mode-translate" title="Déplacer (W)">✥ Déplacer</button>
+      <button class="btn" id="btn-mode-rotate" title="Rotation (E)">↻ Rotation</button>
+      <button class="btn" id="btn-mode-scale" title="Échelle (R)">⤢ Échelle</button>
+      <button class="btn" id="btn-space-toggle" title="Espace World / Local (X)">🌐 World</button>
+      <button class="btn" id="btn-focus-obj" title="Centrer sur la sélection (F)">🎯 Focus</button>
+
+      <div class="divider"></div>
+
+      <button class="btn" id="btn-add-cube">+ Cube</button>
+      <button class="btn" id="btn-add-sphere">+ Sphère</button>
+      <button class="btn" id="btn-add-terrain">+ Terrain</button>
+      <button class="btn" id="btn-add-camera">+ Caméra</button>
+      <button class="btn" id="btn-add-light">+ Lumière</button>
+
+      <div class="divider"></div>
+
+      <label class="btn btn-primary" for="input-import-model">📦 FBX / OBJ</label>
+      <input type="file" id="input-import-model" accept=".fbx,.obj" multiple hidden />
+    </div>
+
+    <div class="toolbar-group">
+      <button class="btn btn-run" id="btn-run-stop">▶ RUN</button>
+    </div>
+
+    <div class="toolbar-group">
+      <button class="btn btn-export" id="btn-open-export">📤 Exporter le jeu</button>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <div class="workspace">
+
+    <!-- LEFT: HIERARCHY -->
+    <aside class="panel hierarchy-panel">
+      <div class="panel-header">
+        <span>Hiérarchie</span>
+        <span id="hierarchy-count" style="color: var(--text-muted);">0</span>
+      </div>
+      <div class="panel-content" id="hierarchy-list"></div>
+    </aside>
+
+    <!-- CENTER: VIEWPORT & ASSETS -->
+    <main class="center-column">
+      <div class="viewport-wrapper" id="viewport-wrapper">
+        <canvas id="viewport-canvas"></canvas>
+
+        <div class="viewport-overlay-top">
+          <div class="mode-pill" id="viewport-mode-pill">🛠 MODE ÉDITEUR</div>
+          <div class="mode-pill hand" id="hand-pill" style="display:none;">
+            ✋ Mode Main (Glisser gauche = Déplacer vue)
+          </div>
+          <div class="mode-pill" id="sculpt-pill" style="display:none; border-color:#f59e0b; color:#fcd34d;">
+            🖌 Sculpture Terrain active
+          </div>
+        </div>
+
+        <div class="viewport-shortcuts-hint" id="shortcuts-hint">
+          <b>Q</b> Main • <b>W/E/R</b> Gizmo • <b>F</b> Focus sélection • <b>Suppr</b> Effacer
+        </div>
+
+        <div class="cam-pip-label" id="cam-pip-label">Aperçu Caméra</div>
+
+        <div class="play-hud" id="play-hud">
+          <span>🎮 <strong>MODE JEU</strong></span>
+          <span>|</span>
+          <span>ZQSD / WASD : Bouger</span>
+          <span>Souris (glisser) : Regarder</span>
+          <span>Espace / Shift : Haut / Bas</span>
+        </div>
+
+        <div class="drop-overlay" id="drop-overlay">
+          Déposez votre fichier .FBX, .OBJ ou Texture (.PNG/.JPG) ici
+        </div>
+      </div>
+
+      <!-- BOTTOM PANEL -->
+      <section class="panel bottom-panel">
+        <div class="panel-header">
+          <div class="tabs">
+            <button class="tab-btn active" data-tab="assets">Assets & Textures</button>
+            <button class="tab-btn" data-tab="console">Console</button>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <label class="btn" for="input-import-texture" style="padding:2px 8px; font-size:10.5px;">🖼 Importer Texture</label>
+            <input type="file" id="input-import-texture" accept="image/*" multiple hidden />
+          </div>
+        </div>
+        <div class="panel-content" id="bottom-assets-tab">
+          <div class="assets-grid" id="assets-grid"></div>
+        </div>
+        <div class="panel-content" id="bottom-console-tab" style="display:none;">
+          <div class="console-list" id="console-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- RIGHT: INSPECTOR -->
+    <aside class="panel inspector-panel">
+      <div class="panel-header">
+        <span>Inspecteur</span>
+      </div>
+      <div class="panel-content" id="inspector-content">
+        <div class="empty-state">
+          Sélectionnez un objet dans la scène ou la hiérarchie pour modifier ses propriétés.
+        </div>
+      </div>
+    </aside>
+
+  </div>
+
+  <!-- EXPORT MODAL -->
+  <div class="modal-backdrop" id="export-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <span>📤 Exporter votre jeu jouable</span>
+        <button class="icon-btn" id="btn-close-export" style="font-size:14px;">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <span class="field-label" style="min-width:95px;">Nom du jeu</span>
+          <input type="text" id="export-game-name" value="MonJeu3D" />
+        </div>
+
+        <div class="export-option">
+          <h4>
+            <span>🌐 Export Navigateur Web (HTML5 autonome)</span>
+            <span class="badge" style="background:#166534;color:#86efac;">JOUABLE DIRECTEMENT</span>
+          </h4>
+          <p>
+            Télécharge un fichier <b>.html</b> unique contenant votre terrain, modèles FBX/OBJ, textures, lumières et caméras jouables. Double-cliquez dessus pour jouer dans votre navigateur ou publiez-le en ligne.
+          </p>
+          <button class="btn btn-primary" id="btn-do-export-web" style="justify-content:center; padding:7px;">
+            ⬇ Télécharger le jeu (.html)
+          </button>
+        </div>
+
+        <div class="export-option">
+          <h4>
+            <span>💻 Export PC Desktop (.zip : Fenêtre App + Projet .exe)</span>
+            <span class="badge" style="background:#3b0764;color:#e9d5ff;">WINDOWS / MAC / LINUX</span>
+          </h4>
+          <p>
+            Télécharge une archive <b>.zip</b> contenant :
+            <br>• <b>Jouer_sur_PC.bat</b> (Windows) & <b>.sh</b> (Mac/Linux) : ouvre le jeu dans une <b>vraie fenêtre application sans barre d'adresse</b>.
+            <br>• Dossier <b>projet-exe-electron/</b> : prêt à être compilé en véritable <b>.exe</b> natif avec Electron.
+          </p>
+          <button class="btn btn-export" id="btn-do-export-pc" style="justify-content:center; padding:7px;">
+            ⬇ Télécharger le package PC (.zip)
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { TransformControls } from 'three/addons/controls/TransformControls.js';
+    import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+    import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+
+    // =========================================================================
+    // STATE & ENGINE CORE
+    // =========================================================================
+    const state = {
+      isPlaying: false,
+      selectedId: null,
+      editorTool: 'translate', // 'hand' | 'translate' | 'rotate' | 'scale'
+      gameObjects: [],
+      nextId: 1,
+      assets: {
+        textures: [],
+        models: []
+      },
+      sculpt: {
+        tool: 'none', // 'none' | 'raise' | 'lower' | 'smooth'
+        radius: 3.5,
+        strength: 0.35
+      },
+      focusAnim: {
+        active: false,
+        progress: 0,
+        startPos: new THREE.Vector3(),
+        endPos: new THREE.Vector3(),
+        startTarget: new THREE.Vector3(),
+        endTarget: new THREE.Vector3()
+      },
+      playState: {
+        keys: {},
+        isLooking: false,
+        yaw: 0,
+        pitch: 0,
+        activeCameraId: null,
+        snapshot: []
+      }
+    };
+
+    const canvas = document.getElementById('viewport-canvas');
+    const viewportWrapper = document.getElementById('viewport-wrapper');
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1b222c);
+    scene.fog = new THREE.FogExp2(0x1b222c, 0.008);
+
+    // Editor Camera
+    const editorCamera = new THREE.PerspectiveCamera(60, 1, 0.1, 1000);
+    editorCamera.position.set(12, 9, 14);
+
+    const orbitControls = new OrbitControls(editorCamera, canvas);
+    orbitControls.enableDamping = true;
+    orbitControls.dampingFactor = 0.08;
+    orbitControls.screenSpacePanning = true;
+    orbitControls.addEventListener('start', () => {
+      state.focusAnim.active = false;
+    });
+
+    // Transform Gizmo (Three.js r169+ uses getHelper())
+    const transformControls = new TransformControls(editorCamera, canvas);
+    const gizmoHelper = transformControls.getHelper();
+    scene.add(gizmoHelper);
+
+    transformControls.addEventListener('dragging-changed', (e) => {
+      orbitControls.enabled = !e.value;
+    });
+    transformControls.addEventListener('objectChange', () => {
+      syncInspectorTransforms();
+    });
+
+    // Editor-only helpers container
+    const editorOnlyGroup = new THREE.Group();
+    scene.add(editorOnlyGroup);
+
+    const gridHelper = new THREE.GridHelper(60, 60, 0x4b5563, 0x2f3540);
+    editorOnlyGroup.add(gridHelper);
+
+    // Default Ambient / Hemisphere Fill Light
+    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x3f3f46, 0.65);
+    scene.add(hemiLight);
+
+    const fbxLoader = new FBXLoader();
+    const objLoader = new OBJLoader();
+    const raycaster = new THREE.Raycaster();
+    const pointerNDC = new THREE.Vector2();
+
+    // =========================================================================
+    // CONSOLE LOGGING
+    // =========================================================================
+    function logConsole(msg, type = 'info') {
+      const list = document.getElementById('console-list');
+      const div = document.createElement('div');
+      div.className = `log-entry ${type}`;
+      const time = new Date().toLocaleTimeString('fr-FR', { hour12: false });
+      div.textContent = `[${time}] ${msg}`;
+      list.prepend(div);
+      if (list.children.length > 60) list.lastChild.remove();
+    }
+
+    // =========================================================================
+    // PROCEDURAL BUILT-IN TEXTURES
+    // =========================================================================
+    function createProceduralTexture(name, drawFn) {
+      const c = document.createElement('canvas');
+      c.width = 256;
+      c.height = 256;
+      const ctx = c.getContext('2d');
+      drawFn(ctx, 256, 256);
+      const dataUrl = c.toDataURL('image/png');
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return { id: 'tex_' + Math.random().toString(36).slice(2, 9), name, url: dataUrl, texture: tex };
+    }
+
+    function initBuiltInTextures() {
+      state.assets.textures.push(
+        createProceduralTexture('Herbe', (ctx, w, h) => {
+          ctx.fillStyle = '#3a6b35';
+          ctx.fillRect(0, 0, w, h);
+          for (let i = 0; i < 3500; i++) {
+            ctx.fillStyle = Math.random() > 0.5 ? '#4c8545' : '#2c5428';
+            ctx.fillRect(Math.random() * w, Math.random() * h, 2, 4);
+          }
+        }),
+        createProceduralTexture('Terre & Roche', (ctx, w, h) => {
+          ctx.fillStyle = '#6b5344';
+          ctx.fillRect(0, 0, w, h);
+          for (let i = 0; i < 2200; i++) {
+            ctx.fillStyle = Math.random() > 0.5 ? '#7d6352' : '#523e31';
+            const s = 2 + Math.random() * 4;
+            ctx.fillRect(Math.random() * w, Math.random() * h, s, s);
+          }
+        }),
+        createProceduralTexture('Damier Prototype', (ctx, w, h) => {
+          const step = 32;
+          for (let y = 0; y < h; y += step) {
+            for (let x = 0; x < w; x += step) {
+              const even = ((x / step) + (y / step)) % 2 === 0;
+              ctx.fillStyle = even ? '#d4d4d8' : '#52525b';
+              ctx.fillRect(x, y, step, step);
+            }
+          }
+        }),
+        createProceduralTexture('Pierre', (ctx, w, h) => {
+          ctx.fillStyle = '#71717a';
+          ctx.fillRect(0, 0, w, h);
+          for (let i = 0; i < 1800; i++) {
+            ctx.fillStyle = Math.random() > 0.5 ? '#a1a1aa' : '#52525b';
+            ctx.fillRect(Math.random() * w, Math.random() * h, 5, 5);
+          }
+        }),
+        createProceduralTexture('Bois', (ctx, w, h) => {
+          ctx.fillStyle = '#855836';
+          ctx.fillRect(0, 0, w, h);
+          for (let y = 0; y < h; y += 3) {
+            ctx.fillStyle = Math.random() > 0.5 ? 'rgba(60,30,10,0.25)' : 'rgba(180,120,70,0.15)';
+            ctx.fillRect(0, y, w, 2);
+          }
+        })
+      );
+    }
+
+    // =========================================================================
+    // GAMEOBJECT SYSTEM & FOCUS / HAND TOOL
+    // =========================================================================
+    function registerGameObject({ name, type, object3D, meta = {} }) {
+      const id = state.nextId++;
+      object3D.userData.gameObjectId = id;
+      scene.add(object3D);
+
+      const go = {
+        id,
+        name,
+        type, // 'mesh' | 'terrain' | 'camera' | 'light' | 'model'
+        object3D,
+        active: true,
+        meta
+      };
+
+      state.gameObjects.push(go);
+      renderHierarchy();
+      selectGameObject(id);
+      return go;
+    }
+
+    function getGameObjectById(id) {
+      return state.gameObjects.find(g => g.id === id) || null;
+    }
+
+    function selectGameObject(id) {
+      state.selectedId = id;
+      const go = getGameObjectById(id);
+
+      if (!go || go.type !== 'terrain') {
+        setSculptTool('none');
+      }
+
+      if (go && !state.isPlaying && state.editorTool !== 'hand' && state.sculpt.tool === 'none') {
+        transformControls.attach(go.object3D);
+      } else {
+        transformControls.detach();
+      }
+
+      document.getElementById('cam-pip-label').style.display =
+        (go && go.type === 'camera' && !state.isPlaying) ? 'block' : 'none';
+
+      renderHierarchy();
+      renderInspector();
+    }
+
+    function deleteGameObject(id) {
+      const idx = state.gameObjects.findIndex(g => g.id === id);
+      if (idx === -1) return;
+      const go = state.gameObjects[idx];
+
+      if (state.selectedId === id) {
+        transformControls.detach();
+        state.selectedId = null;
+      }
+
+      scene.remove(go.object3D);
+      if (go.meta.cameraHelper) {
+        editorOnlyGroup.remove(go.meta.cameraHelper);
+        go.meta.cameraHelper.dispose();
+      }
+      state.gameObjects.splice(idx, 1);
+
+      if (go.type === 'camera' && go.meta.isMain) {
+        const anotherCam = state.gameObjects.find(g => g.type === 'camera');
+        if (anotherCam) anotherCam.meta.isMain = true;
+      }
+
+      renderHierarchy();
+      renderInspector();
+      logConsole(`Objet supprimé : ${go.name}`);
+    }
+
+    function focusSelectedObject() {
+      if (state.isPlaying) return;
+      const go = getGameObjectById(state.selectedId);
+      if (!go) {
+        logConsole('Aucun objet sélectionné pour le Focus (F).', 'warn');
+        return;
+      }
+
+      // Compute bounding box excluding editorOnly helpers if desired, or full object
+      const box = new THREE.Box3();
+      let hasGeometry = false;
+      go.object3D.traverse((child) => {
+        if (child.isMesh && !child.userData.editorOnly) {
+          box.expandByObject(child);
+          hasGeometry = true;
+        }
+      });
+
+      const center = new THREE.Vector3();
+      let radius = 2.5;
+
+      if (hasGeometry && !box.isEmpty()) {
+        box.getCenter(center);
+        const size = new THREE.Vector3();
+        box.getSize(size);
+        radius = Math.max(size.length() * 0.5, 1.0);
+      } else {
+        go.object3D.getWorldPosition(center);
+      }
+
+      const dir = editorCamera.position.clone().sub(orbitControls.target);
+      if (dir.lengthSq() < 0.0001) dir.set(0.6, 0.5, 1);
+      dir.normalize();
+
+      const fovRad = THREE.MathUtils.degToRad(editorCamera.fov);
+      const distance = THREE.MathUtils.clamp((radius / Math.sin(fovRad / 2)) * 1.15, 3.2, 120);
+
+      state.focusAnim.startPos.copy(editorCamera.position);
+      state.focusAnim.startTarget.copy(orbitControls.target);
+      state.focusAnim.endTarget.copy(center);
+      state.focusAnim.endPos.copy(center).addScaledVector(dir, distance);
+      state.focusAnim.progress = 0;
+      state.focusAnim.active = true;
+    }
+
+    function setEditorTool(tool) {
+      state.editorTool = tool;
+
+      const ids = {
+        hand: 'btn-mode-hand',
+        translate: 'btn-mode-translate',
+        rotate: 'btn-mode-rotate',
+        scale: 'btn-mode-scale'
+      };
+      Object.entries(ids).forEach(([k, id]) => {
+        document.getElementById(id).classList.toggle('active', k === tool);
+      });
+
+      const handPill = document.getElementById('hand-pill');
+
+      if (tool === 'hand') {
+        setSculptTool('none');
+        transformControls.detach();
+        orbitControls.mouseButtons = {
+          LEFT: THREE.MOUSE.PAN,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.ROTATE
+        };
+        canvas.style.cursor = 'grab';
+        handPill.style.display = 'block';
+      } else {
+        transformControls.setMode(tool);
+        orbitControls.mouseButtons = {
+          LEFT: THREE.MOUSE.ROTATE,
+          MIDDLE: THREE.MOUSE.PAN,
+          RIGHT: THREE.MOUSE.ROTATE
+        };
+        canvas.style.cursor = 'default';
+        handPill.style.display = 'none';
+
+        const sel = getGameObjectById(state.selectedId);
+        if (sel && !state.isPlaying && state.sculpt.tool === 'none') {
+          transformControls.attach(sel.object3D);
+        }
+      }
+    }
+
+    // =========================================================================
+    // CREATION HELPERS (PRIMITIVES, TERRAIN, CAMERA, LIGHT)
+    // =========================================================================
+    function createPrimitive(kind) {
+      let geom, name, color;
+      if (kind === 'cube') {
+        geom = new THREE.BoxGeometry(1.5, 1.5, 1.5);
+        name = 'Cube';
+        color = 0x60a5fa;
+      } else {
+        geom = new THREE.SphereGeometry(0.9, 32, 24);
+        name = 'Sphère';
+        color = 0xf472b6;
+      }
+
+      const mat = new THREE.MeshStandardMaterial({
+        color,
+        roughness: 0.55,
+        metalness: 0.1
+      });
+
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.position.set(0, 1, 0);
+
+      registerGameObject({
+        name: `${name} (${state.nextId})`,
+        type: 'mesh',
+        object3D: mesh,
+        meta: { textureName: null, tileX: 1, tileY: 1 }
+      });
+    }
+
+    function createDirectionalLight() {
+      const light = new THREE.DirectionalLight(0xffffff, 2.0);
+      light.position.set(10, 18, 10);
+      light.castShadow = true;
+      light.shadow.mapSize.set(2048, 2048);
+      light.shadow.camera.near = 0.5;
+      light.shadow.camera.far = 80;
+      const d = 25;
+      light.shadow.camera.left = -d;
+      light.shadow.camera.right = d;
+      light.shadow.camera.top = d;
+      light.shadow.camera.bottom = -d;
+
+      const bulb = new THREE.Mesh(
+        new THREE.SphereGeometry(0.4, 12, 12),
+        new THREE.MeshBasicMaterial({ color: 0xfef08a })
+      );
+      bulb.userData.editorOnly = true;
+      light.add(bulb);
+
+      registerGameObject({
+        name: `Lumière Directionnelle`,
+        type: 'light',
+        object3D: light
+      });
+    }
+
+    function createGameCamera(pos = new THREE.Vector3(0, 3.5, 10), isMain = false) {
+      const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 500);
+      cam.position.copy(pos);
+
+      const visualGroup = new THREE.Group();
+      visualGroup.userData.editorOnly = true;
+      const body = new THREE.Mesh(
+        new THREE.BoxGeometry(0.7, 0.5, 0.9),
+        new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4 })
+      );
+      const lens = new THREE.Mesh(
+        new THREE.ConeGeometry(0.28, 0.45, 16),
+        new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.2 })
+      );
+      lens.rotation.x = Math.PI / 2;
+      lens.position.z = -0.6;
+      visualGroup.add(body, lens);
+      cam.add(visualGroup);
+
+      const helper = new THREE.CameraHelper(cam);
+      editorOnlyGroup.add(helper);
+
+      const hasMain = state.gameObjects.some(g => g.type === 'camera' && g.meta.isMain);
+      const makeMain = isMain || !hasMain;
+
+      const go = registerGameObject({
+        name: makeMain ? 'Main Camera' : `Caméra (${state.nextId})`,
+        type: 'camera',
+        object3D: cam,
+        meta: {
+          isMain: makeMain,
+          cameraHelper: helper,
+          visualGroup,
+          controlMode: 'fps_terrain',
+          moveSpeed: 9
+        }
+      });
+
+      logConsole(`Caméra ajoutée : ${go.name}`, 'ok');
+      return go;
+    }
+
+    function createTerrain() {
+      const width = 40;
+      const depth = 40;
+      const segments = 64;
+
+      const geom = new THREE.PlaneGeometry(width, depth, segments, segments);
+      geom.rotateX(-Math.PI / 2);
+
+      applyProceduralTerrainHeights(geom, 2.8, 0.12, Math.random() * 100);
+
+      const grassAsset = state.assets.textures[0];
+      const tex = grassAsset.texture.clone();
+      tex.needsUpdate = true;
+      tex.repeat.set(8, 8);
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: tex,
+        roughness: 0.9,
+        metalness: 0.0
+      });
+
+      const terrainMesh = new THREE.Mesh(geom, mat);
+      terrainMesh.receiveShadow = true;
+      terrainMesh.castShadow = true;
+
+      const go = registerGameObject({
+        name: `Terrain (${state.nextId})`,
+        type: 'terrain',
+        object3D: terrainMesh,
+        meta: {
+          width,
+          depth,
+          segments,
+          hillHeight: 2.8,
+          noiseScale: 0.12,
+          textureName: grassAsset.name,
+          tileX: 8,
+          tileY: 8
+        }
+      });
+
+      logConsole(`Terrain créé (${width}x${depth}m)`, 'ok');
+      return go;
+    }
+
+    function applyProceduralTerrainHeights(geometry, amplitude, freq, seed = 1) {
+      const pos = geometry.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const z = pos.getZ(i);
+        const h =
+          Math.sin((x + seed) * freq) * Math.cos((z + seed) * freq) * amplitude +
+          Math.sin((x - seed) * freq * 2.1) * Math.cos((z + seed) * freq * 1.7) * (amplitude * 0.35);
+        pos.setY(i, Math.max(-2, h));
+      }
+      pos.needsUpdate = true;
+      geometry.computeVertexNormals();
+    }
+
+    // =========================================================================
+    // IMPORT FBX & OBJ + TEXTURES
+    // =========================================================================
+    async function handleModelFiles(files) {
+      for (const file of files) {
+        const ext = file.name.split('.').pop().toLowerCase();
+        if (ext !== 'fbx' && ext !== 'obj') continue;
+
+        try {
+          let loadedGroup;
+          if (ext === 'fbx') {
+            const buffer = await file.arrayBuffer();
+            loadedGroup = fbxLoader.parse(buffer, '');
+          } else {
+            const text = await file.text();
+            loadedGroup = objLoader.parse(text);
+          }
+
+          loadedGroup.traverse((child) => {
+            if (child.isMesh) {
+              child.castShadow = true;
+              child.receiveShadow = true;
+              if (!child.material || Array.isArray(child.material)) {
+                child.material = new THREE.MeshStandardMaterial({
+                  color: 0xd4d4d8,
+                  roughness: 0.6,
+                  metalness: 0.1
+                });
+              } else if (child.material.isMeshPhongMaterial || child.material.isMeshLambertMaterial) {
+                const old = child.material;
+                child.material = new THREE.MeshStandardMaterial({
+                  color: old.color ? old.color.clone() : new THREE.Color(0xd4d4d8),
+                  map: old.map || null,
+                  roughness: 0.6,
+                  metalness: 0.1
+                });
+              }
+            }
+          });
+
+          const box = new THREE.Box3().setFromObject(loadedGroup);
+          const size = new THREE.Vector3();
+          box.getSize(size);
+          const maxDim = Math.max(size.x, size.y, size.z);
+          if (maxDim > 15 || (maxDim > 0 && maxDim < 0.2)) {
+            const factor = 3.5 / maxDim;
+            loadedGroup.scale.multiplyScalar(factor);
+            logConsole(`Échelle auto-ajustée pour ${file.name} (facteur ${factor.toFixed(3)})`);
+          }
+
+          const boxAfter = new THREE.Box3().setFromObject(loadedGroup);
+          const center = new THREE.Vector3();
+          boxAfter.getCenter(center);
+          loadedGroup.position.set(-center.x, -boxAfter.min.y, -center.z);
+
+          const root = new THREE.Group();
+          root.add(loadedGroup);
+
+          const assetId = 'mod_' + Math.random().toString(36).slice(2, 9);
+          state.assets.models.push({
+            id: assetId,
+            name: file.name,
+            ext: ext.toUpperCase(),
+            template: root.clone()
+          });
+
+          registerGameObject({
+            name: file.name.replace(/\.(fbx|obj)$/i, ''),
+            type: 'model',
+            object3D: root,
+            meta: { textureName: null, tileX: 1, tileY: 1, sourceFile: file.name }
+          });
+
+          renderAssets();
+          logConsole(`Modèle ${ext.toUpperCase()} importé : ${file.name}`, 'ok');
+        } catch (err) {
+          console.error(err);
+          logConsole(`Erreur import ${file.name} : ${err.message}`, 'err');
+        }
+      }
+    }
+
+    function handleTextureFiles(files) {
+      for (const file of files) {
+        if (!file.type.startsWith('image/')) continue;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const img = new Image();
+          img.onload = () => {
+            const tex = new THREE.Texture(img);
+            tex.needsUpdate = true;
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.RepeatWrapping;
+            tex.colorSpace = THREE.SRGBColorSpace;
+
+            const texAsset = {
+              id: 'tex_' + Math.random().toString(36).slice(2, 9),
+              name: file.name,
+              url: ev.target.result,
+              texture: tex
+            };
+            state.assets.textures.push(texAsset);
+            renderAssets();
+            logConsole(`Texture importée : ${file.name}`, 'ok');
+
+            const sel = getGameObjectById(state.selectedId);
+            if (sel && ['mesh', 'terrain', 'model'].includes(sel.type)) {
+              assignTextureToGameObject(sel, texAsset);
+              renderInspector();
+            }
+          };
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      }
+    }
+
+    function assignTextureToGameObject(go, texAsset) {
+      const tileX = go.meta.tileX || 1;
+      const tileY = go.meta.tileY || 1;
+
+      const clonedTex = texAsset.texture.clone();
+      clonedTex.needsUpdate = true;
+      clonedTex.wrapS = THREE.RepeatWrapping;
+      clonedTex.wrapT = THREE.RepeatWrapping;
+      clonedTex.repeat.set(tileX, tileY);
+      clonedTex.colorSpace = THREE.SRGBColorSpace;
+
+      go.object3D.traverse((child) => {
+        if (child.isMesh && !child.userData.editorOnly) {
+          if (Array.isArray(child.material)) {
+            child.material.forEach(m => {
+              m.map = clonedTex;
+              m.color.setHex(0xffffff);
+              m.needsUpdate = true;
+            });
+          } else if (child.material) {
+            child.material.map = clonedTex;
+            child.material.color.setHex(0xffffff);
+            child.material.needsUpdate = true;
+          }
+        }
+      });
+
+      go.meta.textureName = texAsset.name;
+      logConsole(`Texture "${texAsset.name}" assignée à "${go.name}"`, 'ok');
+    }
+
+    function updateTextureTiling(go, tileX, tileY) {
+      go.meta.tileX = tileX;
+      go.meta.tileY = tileY;
+      go.object3D.traverse((child) => {
+        if (child.isMesh && child.material && child.material.map) {
+          child.material.map.repeat.set(tileX, tileY);
+        }
+      });
+    }
+
+    function getFirstMaterial(object3D) {
+      let found = null;
+      object3D.traverse((c) => {
+        if (!found && c.isMesh && !c.userData.editorOnly && c.material) {
+          found = Array.isArray(c.material) ? c.material[0] : c.material;
+        }
+      });
+      return found;
+    }
+
+    // =========================================================================
+    // TERRAIN SCULPTING
+    // =========================================================================
+    let isSculpting = false;
+
+    function setSculptTool(tool) {
+      state.sculpt.tool = tool;
+      const pill = document.getElementById('sculpt-pill');
+      pill.style.display = tool === 'none' ? 'none' : 'block';
+    }
+
+    function sculptTerrainAt(clientX, clientY) {
+      const go = getGameObjectById(state.selectedId);
+      if (!go || go.type !== 'terrain' || state.sculpt.tool === 'none') return;
+
+      const rect = canvas.getBoundingClientRect();
+      pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(pointerNDC, editorCamera);
+      const hits = raycaster.intersectObject(go.object3D, false);
+      if (hits.length === 0) return;
+
+      const hitLocal = go.object3D.worldToLocal(hits[0].point.clone());
+      const geom = go.object3D.geometry;
+      const pos = geom.attributes.position;
+      const { radius, strength, tool } = state.sculpt;
+
+      let avgY = 0;
+      let count = 0;
+      if (tool === 'smooth') {
+        for (let i = 0; i < pos.count; i++) {
+          const dx = pos.getX(i) - hitLocal.x;
+          const dz = pos.getZ(i) - hitLocal.z;
+          if (Math.hypot(dx, dz) < radius) {
+            avgY += pos.getY(i);
+            count++;
+          }
+        }
+        if (count > 0) avgY /= count;
+      }
+
+      for (let i = 0; i < pos.count; i++) {
+        const dx = pos.getX(i) - hitLocal.x;
+        const dz = pos.getZ(i) - hitLocal.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist < radius) {
+          const falloff = Math.cos((dist / radius) * (Math.PI / 2));
+          const curY = pos.getY(i);
+          if (tool === 'raise') {
+            pos.setY(i, curY + strength * falloff);
+          } else if (tool === 'lower') {
+            pos.setY(i, curY - strength * falloff);
+          } else if (tool === 'smooth' && count > 0) {
+            pos.setY(i, THREE.MathUtils.lerp(curY, avgY, 0.25 * falloff));
+          }
+        }
+      }
+
+      pos.needsUpdate = true;
+      geom.computeVertexNormals();
+    }
+
+    // =========================================================================
+    // UI RENDERING: HIERARCHY, INSPECTOR, ASSETS
+    // =========================================================================
+    function renderHierarchy() {
+      const list = document.getElementById('hierarchy-list');
+      document.getElementById('hierarchy-count').textContent = state.gameObjects.length;
+      list.innerHTML = '';
+
+      const icons = {
+        camera: '🎥',
+        terrain: '⛰',
+        light: '💡',
+        model: '📦',
+        mesh: '🧊'
+      };
+
+      state.gameObjects.forEach((go) => {
+        const item = document.createElement('div');
+        item.className = `tree-item ${go.id === state.selectedId ? 'selected' : ''}`;
+        item.onclick = () => selectGameObject(go.id);
+        item.ondblclick = () => {
+          selectGameObject(go.id);
+          focusSelectedObject();
+        };
+
+        const left = document.createElement('div');
+        left.className = 'tree-item-left';
+        const mainTag = (go.type === 'camera' && go.meta.isMain) ? '<span class="badge" style="background:#166534;color:#86efac;">MAIN</span>' : '';
+        left.innerHTML = `<span>${icons[go.type] || '•'}</span><span style="overflow:hidden;text-overflow:ellipsis;">${go.name}</span>${mainTag}`;
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn';
+        delBtn.textContent = '✕';
+        delBtn.title = 'Supprimer';
+        delBtn.onclick = (e) => {
+          e.stopPropagation();
+          deleteGameObject(go.id);
+        };
+
+        item.appendChild(left);
+        item.appendChild(delBtn);
+        list.appendChild(item);
+      });
+    }
+
+    function renderInspector() {
+      const container = document.getElementById('inspector-content');
+      const go = getGameObjectById(state.selectedId);
+
+      if (!go) {
+        container.innerHTML = `<div class="empty-state">Sélectionnez un objet dans la scène ou la hiérarchie.</div>`;
+        return;
+      }
+
+      const obj = go.object3D;
+      const radToDeg = THREE.MathUtils.radToDeg;
+      const degToRad = THREE.MathUtils.degToRad;
+
+      let html = `
+        <div class="section">
+          <div class="section-title">
+            <span>GameObject</span>
+            <span class="badge">${go.type.toUpperCase()}</span>
+          </div>
+          <div class="section-body">
+            <div class="field-row">
+              <span class="field-label">Nom</span>
+              <input type="text" id="insp-name" value="${go.name}" />
+            </div>
+            <div class="field-row">
+              <span class="field-label">Actif</span>
+              <input type="checkbox" id="insp-active" ${go.active ? 'checked' : ''} style="width:auto;" />
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title"><span>Transform</span></div>
+          <div class="section-body">
+            <div class="field-row">
+              <span class="field-label">Position</span>
+              <div class="vec3-row">
+                <div class="vec-input-wrap"><span class="vec-axis axis-x">X</span><input type="number" step="0.1" id="pos-x" value="${obj.position.x.toFixed(2)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-y">Y</span><input type="number" step="0.1" id="pos-y" value="${obj.position.y.toFixed(2)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-z">Z</span><input type="number" step="0.1" id="pos-z" value="${obj.position.z.toFixed(2)}"></div>
+              </div>
+            </div>
+            <div class="field-row">
+              <span class="field-label">Rotation</span>
+              <div class="vec3-row">
+                <div class="vec-input-wrap"><span class="vec-axis axis-x">X</span><input type="number" step="1" id="rot-x" value="${radToDeg(obj.rotation.x).toFixed(1)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-y">Y</span><input type="number" step="1" id="rot-y" value="${radToDeg(obj.rotation.y).toFixed(1)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-z">Z</span><input type="number" step="1" id="rot-z" value="${radToDeg(obj.rotation.z).toFixed(1)}"></div>
+              </div>
+            </div>
+            <div class="field-row">
+              <span class="field-label">Échelle</span>
+              <div class="vec3-row">
+                <div class="vec-input-wrap"><span class="vec-axis axis-x">X</span><input type="number" step="0.1" id="scl-x" value="${obj.scale.x.toFixed(2)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-y">Y</span><input type="number" step="0.1" id="scl-y" value="${obj.scale.y.toFixed(2)}"></div>
+                <div class="vec-input-wrap"><span class="vec-axis axis-z">Z</span><input type="number" step="0.1" id="scl-z" value="${obj.scale.z.toFixed(2)}"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+
+      if (['mesh', 'terrain', 'model'].includes(go.type)) {
+        const mat = getFirstMaterial(obj);
+        const hexColor = mat && mat.color ? '#' + mat.color.getHexString() : '#ffffff';
+        const rough = mat && mat.roughness !== undefined ? mat.roughness : 0.6;
+        const metal = mat && mat.metalness !== undefined ? mat.metalness : 0.1;
+
+        const texOptions = state.assets.textures.map(t =>
+          `<option value="${t.id}" ${go.meta.textureName === t.name ? 'selected' : ''}>${t.name}</option>`
+        ).join('');
+
+        html += `
+          <div class="section">
+            <div class="section-title"><span>Matériau & Texture</span></div>
+            <div class="section-body">
+              <div class="field-row">
+                <span class="field-label">Couleur</span>
+                <input type="color" id="mat-color" value="${hexColor}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Rugosité</span>
+                <input type="range" id="mat-rough" min="0" max="1" step="0.05" value="${rough}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Métal</span>
+                <input type="range" id="mat-metal" min="0" max="1" step="0.05" value="${metal}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Texture</span>
+                <select id="mat-texture-select">
+                  <option value="">-- Aucune --</option>
+                  ${texOptions}
+                </select>
+              </div>
+              <div class="field-row">
+                <span class="field-label">Tiling (X/Y)</span>
+                <div class="btn-grid" style="flex:1;">
+                  <input type="number" id="mat-tile-x" min="0.1" step="0.5" value="${go.meta.tileX || 1}" />
+                  <input type="number" id="mat-tile-y" min="0.1" step="0.5" value="${go.meta.tileY || 1}" />
+                </div>
+              </div>
+              <label class="btn" for="insp-upload-tex" style="justify-content:center;">🖼 Charger une texture locale...</label>
+              <input type="file" id="insp-upload-tex" accept="image/*" hidden />
+            </div>
+          </div>
+        `;
+      }
+
+      if (go.type === 'terrain') {
+        html += `
+          <div class="section">
+            <div class="section-title"><span>Outils Terrain</span></div>
+            <div class="section-body">
+              <div class="field-row">
+                <span class="field-label">Hauteur relief</span>
+                <input type="number" id="ter-amp" step="0.5" value="${go.meta.hillHeight}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Fréquence</span>
+                <input type="number" id="ter-freq" step="0.02" value="${go.meta.noiseScale}" />
+              </div>
+              <div class="btn-grid">
+                <button class="btn btn-primary" id="btn-ter-gen">⛰ Générer Relief</button>
+                <button class="btn" id="btn-ter-flat">▬ Aplatir</button>
+              </div>
+              <hr style="border-color: var(--border); border-width: 1px 0 0 0; margin: 4px 0;">
+              <span style="font-weight:600; font-size:11px;">Pinceau Sculpture (Maintenir Clic)</span>
+              <div class="btn-grid-3">
+                <button class="btn ${state.sculpt.tool === 'raise' ? 'active' : ''}" data-sculpt="raise">▲ Élever</button>
+                <button class="btn ${state.sculpt.tool === 'lower' ? 'active' : ''}" data-sculpt="lower">▼ Creuser</button>
+                <button class="btn ${state.sculpt.tool === 'smooth' ? 'active' : ''}" data-sculpt="smooth">≈ Lisser</button>
+              </div>
+              <button class="btn ${state.sculpt.tool === 'none' ? 'active' : ''}" data-sculpt="none" style="justify-content:center;">✖ Quitter mode sculpture</button>
+              <div class="field-row">
+                <span class="field-label">Rayon</span>
+                <input type="range" id="sculpt-rad" min="1" max="12" step="0.5" value="${state.sculpt.radius}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Force</span>
+                <input type="range" id="sculpt-str" min="0.05" max="1.2" step="0.05" value="${state.sculpt.strength}" />
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (go.type === 'camera') {
+        html += `
+          <div class="section">
+            <div class="section-title"><span>Caméra</span></div>
+            <div class="section-body">
+              <div class="field-row">
+                <span class="field-label">Principale</span>
+                <input type="checkbox" id="cam-main" ${go.meta.isMain ? 'checked' : ''} style="width:auto;" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">FOV</span>
+                <input type="number" id="cam-fov" min="20" max="120" value="${obj.fov}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Mode Jeu</span>
+                <select id="cam-ctrl-mode">
+                  <option value="fps_terrain" ${go.meta.controlMode === 'fps_terrain' ? 'selected' : ''}>FPS (Suit le Terrain)</option>
+                  <option value="free" ${go.meta.controlMode === 'free' ? 'selected' : ''}>Caméra Libre (Fly)</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <span class="field-label">Vitesse</span>
+                <input type="number" id="cam-speed" min="1" max="50" value="${go.meta.moveSpeed}" />
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      if (go.type === 'light') {
+        html += `
+          <div class="section">
+            <div class="section-title"><span>Lumière</span></div>
+            <div class="section-body">
+              <div class="field-row">
+                <span class="field-label">Couleur</span>
+                <input type="color" id="light-color" value="#${obj.color.getHexString()}" />
+              </div>
+              <div class="field-row">
+                <span class="field-label">Intensité</span>
+                <input type="range" id="light-intensity" min="0" max="5" step="0.1" value="${obj.intensity}" />
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      container.innerHTML = html;
+
+      document.getElementById('insp-name').onchange = (e) => {
+        go.name = e.target.value || go.name;
+        renderHierarchy();
+      };
+      document.getElementById('insp-active').onchange = (e) => {
+        go.active = e.target.checked;
+        obj.visible = go.active;
+      };
+
+      ['x', 'y', 'z'].forEach((axis) => {
+        document.getElementById(`pos-${axis}`).oninput = (e) => {
+          obj.position[axis] = parseFloat(e.target.value) || 0;
+        };
+        document.getElementById(`rot-${axis}`).oninput = (e) => {
+          obj.rotation[axis] = degToRad(parseFloat(e.target.value) || 0);
+        };
+        document.getElementById(`scl-${axis}`).oninput = (e) => {
+          obj.scale[axis] = Math.max(0.01, parseFloat(e.target.value) || 1);
+        };
+      });
+
+      if (['mesh', 'terrain', 'model'].includes(go.type)) {
+        document.getElementById('mat-color').oninput = (e) => {
+          obj.traverse((c) => {
+            if (c.isMesh && !c.userData.editorOnly && c.material) {
+              const mats = Array.isArray(c.material) ? c.material : [c.material];
+              mats.forEach(m => m.color && m.color.set(e.target.value));
+            }
+          });
+        };
+        document.getElementById('mat-rough').oninput = (e) => {
+          const val = parseFloat(e.target.value);
+          obj.traverse((c) => {
+            if (c.isMesh && !c.userData.editorOnly && c.material) {
+              const mats = Array.isArray(c.material) ? c.material : [c.material];
+              mats.forEach(m => { if (m.roughness !== undefined) m.roughness = val; });
+            }
+          });
+        };
+        document.getElementById('mat-metal').oninput = (e) => {
+          const val = parseFloat(e.target.value);
+          obj.traverse((c) => {
+            if (c.isMesh && !c.userData.editorOnly && c.material) {
+              const mats = Array.isArray(c.material) ? c.material : [c.material];
+              mats.forEach(m => { if (m.metalness !== undefined) m.metalness = val; });
+            }
+          });
+        };
+        document.getElementById('mat-texture-select').onchange = (e) => {
+          const texId = e.target.value;
+          if (!texId) {
+            obj.traverse((c) => {
+              if (c.isMesh && !c.userData.editorOnly && c.material) {
+                const mats = Array.isArray(c.material) ? c.material : [c.material];
+                mats.forEach(m => { m.map = null; m.needsUpdate = true; });
+              }
+            });
+            go.meta.textureName = null;
+          } else {
+            const texAsset = state.assets.textures.find(t => t.id === texId);
+            if (texAsset) assignTextureToGameObject(go, texAsset);
+          }
+        };
+
+        const onTile = () => {
+          const tx = parseFloat(document.getElementById('mat-tile-x').value) || 1;
+          const ty = parseFloat(document.getElementById('mat-tile-y').value) || 1;
+          updateTextureTiling(go, tx, ty);
+        };
+        document.getElementById('mat-tile-x').oninput = onTile;
+        document.getElementById('mat-tile-y').oninput = onTile;
+
+        document.getElementById('insp-upload-tex').onchange = (e) => {
+          handleTextureFiles(e.target.files);
+        };
+      }
+
+      if (go.type === 'terrain') {
+        document.getElementById('btn-ter-gen').onclick = () => {
+          go.meta.hillHeight = parseFloat(document.getElementById('ter-amp').value) || 2;
+          go.meta.noiseScale = parseFloat(document.getElementById('ter-freq').value) || 0.1;
+          applyProceduralTerrainHeights(obj.geometry, go.meta.hillHeight, go.meta.noiseScale, Math.random() * 200);
+          logConsole('Relief du terrain régénéré', 'ok');
+        };
+        document.getElementById('btn-ter-flat').onclick = () => {
+          const pos = obj.geometry.attributes.position;
+          for (let i = 0; i < pos.count; i++) pos.setY(i, 0);
+          pos.needsUpdate = true;
+          obj.geometry.computeVertexNormals();
+          logConsole('Terrain aplati');
+        };
+
+        container.querySelectorAll('[data-sculpt]').forEach(btn => {
+          btn.onclick = () => {
+            setSculptTool(btn.dataset.sculpt);
+            if (btn.dataset.sculpt !== 'none') {
+              transformControls.detach();
+            } else if (state.editorTool !== 'hand') {
+              transformControls.attach(obj);
+            }
+            renderInspector();
+          };
+        });
+        document.getElementById('sculpt-rad').oninput = (e) => state.sculpt.radius = parseFloat(e.target.value);
+        document.getElementById('sculpt-str').oninput = (e) => state.sculpt.strength = parseFloat(e.target.value);
+      }
+
+      if (go.type === 'camera') {
+        document.getElementById('cam-main').onchange = (e) => {
+          if (e.target.checked) {
+            state.gameObjects.forEach(g => { if (g.type === 'camera') g.meta.isMain = false; });
+            go.meta.isMain = true;
+          } else {
+            go.meta.isMain = false;
+          }
+          renderHierarchy();
+        };
+        document.getElementById('cam-fov').oninput = (e) => {
+          obj.fov = Math.min(120, Math.max(20, parseFloat(e.target.value) || 60));
+          obj.updateProjectionMatrix();
+          if (go.meta.cameraHelper) go.meta.cameraHelper.update();
+        };
+        document.getElementById('cam-ctrl-mode').onchange = (e) => go.meta.controlMode = e.target.value;
+        document.getElementById('cam-speed').oninput = (e) => go.meta.moveSpeed = parseFloat(e.target.value) || 8;
+      }
+
+      if (go.type === 'light') {
+        document.getElementById('light-color').oninput = (e) => obj.color.set(e.target.value);
+        document.getElementById('light-intensity').oninput = (e) => obj.intensity = parseFloat(e.target.value);
+      }
+    }
+
+    function syncInspectorTransforms() {
+      const go = getGameObjectById(state.selectedId);
+      if (!go) return;
+      const obj = go.object3D;
+      const radToDeg = THREE.MathUtils.radToDeg;
+      const setVal = (id, v) => {
+        const el = document.getElementById(id);
+        if (el && document.activeElement !== el) el.value = v;
+      };
+      setVal('pos-x', obj.position.x.toFixed(2));
+      setVal('pos-y', obj.position.y.toFixed(2));
+      setVal('pos-z', obj.position.z.toFixed(2));
+      setVal('rot-x', radToDeg(obj.rotation.x).toFixed(1));
+      setVal('rot-y', radToDeg(obj.rotation.y).toFixed(1));
+      setVal('rot-z', radToDeg(obj.rotation.z).toFixed(1));
+      setVal('scl-x', obj.scale.x.toFixed(2));
+      setVal('scl-y', obj.scale.y.toFixed(2));
+      setVal('scl-z', obj.scale.z.toFixed(2));
+    }
+
+    function renderAssets() {
+      const grid = document.getElementById('assets-grid');
+      grid.innerHTML = '';
+
+      state.assets.models.forEach((mod) => {
+        const card = document.createElement('div');
+        card.className = 'asset-card';
+        card.title = 'Cliquer pour ajouter une instance dans la scène';
+        card.innerHTML = `
+          <div class="asset-thumb">📦</div>
+          <div class="asset-name">${mod.name}</div>
+        `;
+        card.onclick = () => {
+          const clone = mod.template.clone();
+          clone.position.set((Math.random() - 0.5) * 4, 0, (Math.random() - 0.5) * 4);
+          registerGameObject({
+            name: mod.name.replace(/\.(fbx|obj)$/i, ''),
+            type: 'model',
+            object3D: clone,
+            meta: { textureName: null, tileX: 1, tileY: 1 }
+          });
+        };
+        grid.appendChild(card);
+      });
+
+      state.assets.textures.forEach((tex) => {
+        const card = document.createElement('div');
+        card.className = 'asset-card';
+        card.title = `Assigner "${tex.name}" à l'objet sélectionné`;
+        card.innerHTML = `
+          <div class="asset-thumb"><img src="${tex.url}" alt="${tex.name}" /></div>
+          <div class="asset-name">${tex.name}</div>
+        `;
+        card.onclick = () => {
+          const go = getGameObjectById(state.selectedId);
+          if (!go || !['mesh', 'terrain', 'model'].includes(go.type)) {
+            logConsole('Sélectionnez un objet 3D ou un Terrain pour appliquer cette texture.', 'warn');
+            return;
+          }
+          assignTextureToGameObject(go, tex);
+          renderInspector();
+        };
+        grid.appendChild(card);
+      });
+    }
+
+    // =========================================================================
+    // EXPORT SYSTEM (WEB HTML5 + PC DESKTOP PACKAGE)
+    // =========================================================================
+    function cloneWithoutEditorHelpers(obj) {
+      if (obj.userData && obj.userData.editorOnly) return null;
+      const cloned = obj.clone(false);
+      for (const child of obj.children) {
+        const childClone = cloneWithoutEditorHelpers(child);
+        if (childClone) cloned.add(childClone);
+      }
+      return cloned;
+    }
+
+    function serializeProjectForExport() {
+      const exportScene = new THREE.Scene();
+      exportScene.background = scene.background.clone();
+      exportScene.fog = scene.fog.clone();
+
+      // Add HemisphereLight
+      exportScene.add(hemiLight.clone());
+
+      const cameras = [];
+      const terrainUuids = [];
+
+      state.gameObjects.forEach((go) => {
+        if (!go.active) return;
+        const cleanClone = cloneWithoutEditorHelpers(go.object3D);
+        if (!cleanClone) return;
+        exportScene.add(cleanClone);
+
+        if (go.type === 'terrain') {
+          terrainUuids.push(cleanClone.uuid);
+        }
+        if (go.type === 'camera') {
+          cameras.push({
+            uuid: cleanClone.uuid,
+            name: go.name,
+            isMain: !!go.meta.isMain,
+            controlMode: go.meta.controlMode || 'fps_terrain',
+            moveSpeed: go.meta.moveSpeed || 9
+          });
+        }
+      });
+
+      const sceneJson = exportScene.toJSON();
+      return {
+        sceneJson,
+        cameras,
+        terrainUuids
+      };
+    }
+
+    function buildPlayableHtml(gameTitle) {
+      const payload = serializeProjectForExport();
+      const safeTitle = (gameTitle || 'MonJeu3D').replace(/[<>]/g, '');
+      const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+
+      return `<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${safeTitle}</title>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.173.0/build/three.module.js"
+    }
+  }
+  <\/script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #09090b; color: #f4f4f5; font-family: system-ui, Segoe UI, sans-serif; overflow: hidden; height: 100vh; }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    #overlay {
+      position: fixed; inset: 0; background: rgba(9, 9, 11, 0.78);
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; backdrop-filter: blur(5px); z-index: 10; text-align: center; padding: 20px;
+    }
+    #overlay.hidden { display: none; }
+    h1 { font-size: 32px; letter-spacing: 1px; color: #60a5fa; }
+    .controls-box {
+      background: rgba(39, 39, 42, 0.85); border: 1px solid #3f3f46; border-radius: 10px;
+      padding: 14px 22px; font-size: 13px; line-height: 1.8; color: #d4d4d8;
+    }
+    .btn {
+      background: #22c55e; color: #052e16; border: none; border-radius: 8px;
+      padding: 12px 28px; font-size: 15px; font-weight: 700; cursor: pointer;
+    }
+    .btn:hover { background: #4ade80; }
+    #hud {
+      position: fixed; top: 12px; left: 12px; right: 12px; display: flex;
+      justify-content: space-between; align-items: center; pointer-events: none; z-index: 5;
+    }
+    .hud-pill {
+      background: rgba(15, 23, 42, 0.75); border: 1px solid rgba(255,255,255,0.15);
+      padding: 6px 12px; border-radius: 8px; font-size: 12px; pointer-events: auto;
+    }
+    button.hud-pill { color: #fff; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div class="hud-pill" id="cam-label">🎥 Caméra</div>
+    <div style="display:flex; gap:8px;">
+      <button class="hud-pill" id="btn-switch-cam" style="display:none;">🔄 Changer Caméra (C)</button>
+      <button class="hud-pill" id="btn-fullscreen">⛶ Plein écran</button>
+    </div>
+  </div>
+
+  <div id="overlay">
+    <h1>${safeTitle}</h1>
+    <div class="controls-box">
+      <div><b>ZQSD / WASD / Flèches</b> : Se déplacer</div>
+      <div><b>Souris</b> : Regarder autour (Cliquer pour verrouiller ou glisser)</div>
+      <div><b>Espace / Shift</b> : Monter / Descendre (Caméra libre)</div>
+      <div><b>ESC</b> : Pause</div>
+    </div>
+    <button class="btn" id="btn-play">▶ JOUER</button>
+  </div>
+
+  <canvas id="game-canvas"></canvas>
+
+  <script id="game-data" type="application/json">${safeJson}<\/script>
+  <script type="module">
+    import * as THREE from 'three';
+
+    const data = JSON.parse(document.getElementById('game-data').textContent);
+    const canvas = document.getElementById('game-canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+    const loader = new THREE.ObjectLoader();
+    const scene = loader.parse(data.sceneJson);
+
+    const terrains = [];
+    const camMap = new Map();
+    scene.traverse((obj) => {
+      if (data.terrainUuids.includes(obj.uuid)) terrains.push(obj);
+      const camCfg = data.cameras.find(c => c.uuid === obj.uuid);
+      if (camCfg) camMap.set(obj.uuid, { obj, cfg: camCfg });
+    });
+
+    let activeCamIndex = Math.max(0, data.cameras.findIndex(c => c.isMain));
+    let activeCamera = null;
+    let activeCfg = { controlMode: 'free', moveSpeed: 9, name: 'Caméra par défaut' };
+
+    if (data.cameras.length > 0) {
+      const entry = camMap.get(data.cameras[activeCamIndex].uuid);
+      activeCamera = entry.obj;
+      activeCfg = entry.cfg;
+    } else {
+      activeCamera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+      activeCamera.position.set(0, 4, 12);
+    }
+
+    let yaw = 0, pitch = 0;
+    function syncAnglesFromCam() {
+      const euler = new THREE.Euler().setFromQuaternion(activeCamera.quaternion, 'YXZ');
+      yaw = euler.y;
+      pitch = euler.x;
+      activeCamera.aspect = window.innerWidth / window.innerHeight;
+      activeCamera.updateProjectionMatrix();
+      document.getElementById('cam-label').textContent = '🎥 ' + activeCfg.name;
+    }
+    syncAnglesFromCam();
+
+    if (data.cameras.length > 1) {
+      const btnSwitch = document.getElementById('btn-switch-cam');
+      btnSwitch.style.display = 'inline-block';
+      btnSwitch.onclick = switchCamera;
+    }
+
+    function switchCamera() {
+      if (data.cameras.length <= 1) return;
+      activeCamIndex = (activeCamIndex + 1) % data.cameras.length;
+      const entry = camMap.get(data.cameras[activeCamIndex].uuid);
+      activeCamera = entry.obj;
+      activeCfg = entry.cfg;
+      syncAnglesFromCam();
+    }
+
+    const keys = {};
+    let isDraggingLook = false;
+    const overlay = document.getElementById('overlay');
+
+    document.getElementById('btn-play').onclick = () => {
+      overlay.classList.add('hidden');
+      if (canvas.requestPointerLock) {
+        try { canvas.requestPointerLock(); } catch {}
+      }
+    };
+
+    document.getElementById('btn-fullscreen').onclick = () => {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+      else document.exitFullscreen().catch(() => {});
+    };
+
+    canvas.addEventListener('pointerdown', () => { isDraggingLook = true; });
+    window.addEventListener('pointerup', () => { isDraggingLook = false; });
+    window.addEventListener('pointermove', (e) => {
+      if (!overlay.classList.contains('hidden')) return;
+      if (document.pointerLockElement === canvas || isDraggingLook) {
+        yaw -= e.movementX * 0.0028;
+        pitch = THREE.MathUtils.clamp(pitch - e.movementY * 0.0028, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
+      }
+    });
+
+    window.addEventListener('keydown', (e) => {
+      keys[e.code] = true;
+      keys['key_' + e.key.toLowerCase()] = true;
+      if (e.key.toLowerCase() === 'c') switchCamera();
+      if (e.code === 'Escape' && document.pointerLockElement !== canvas) {
+        overlay.classList.toggle('hidden');
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      keys[e.code] = false;
+      keys['key_' + e.key.toLowerCase()] = false;
+    });
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement !== canvas && overlay.classList.contains('hidden')) {
+        // Allow user to keep playing via drag or press ESC to show menu
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      activeCamera.aspect = window.innerWidth / window.innerHeight;
+      activeCamera.updateProjectionMatrix();
+    });
+
+    const clock = new THREE.Clock();
+    const downRay = new THREE.Raycaster();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      if (overlay.classList.contains('hidden')) {
+        const euler = new THREE.Euler(pitch, yaw, 0, 'YXZ');
+        activeCamera.quaternion.setFromEuler(euler);
+
+        const speed = (activeCfg.moveSpeed || 9) * dt;
+        const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCamera.quaternion);
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(activeCamera.quaternion);
+
+        if (activeCfg.controlMode === 'fps_terrain') {
+          forward.y = 0; forward.normalize();
+          right.y = 0; right.normalize();
+        }
+
+        if (keys['key_z'] || keys['key_w'] || keys['ArrowUp']) activeCamera.position.addScaledVector(forward, speed);
+        if (keys['key_s'] || keys['ArrowDown']) activeCamera.position.addScaledVector(forward, -speed);
+        if (keys['key_d'] || keys['ArrowRight']) activeCamera.position.addScaledVector(right, speed);
+        if (keys['key_q'] || keys['key_a'] || keys['ArrowLeft']) activeCamera.position.addScaledVector(right, -speed);
+
+        if (activeCfg.controlMode === 'free') {
+          if (keys['Space']) activeCamera.position.y += speed;
+          if (keys['ShiftLeft'] || keys['ShiftRight']) activeCamera.position.y -= speed;
+        } else if (terrains.length > 0) {
+          downRay.set(new THREE.Vector3(activeCamera.position.x, activeCamera.position.y + 50, activeCamera.position.z), new THREE.Vector3(0, -1, 0));
+          const hits = downRay.intersectObjects(terrains, false);
+          if (hits.length > 0) {
+            activeCamera.position.y = THREE.MathUtils.lerp(activeCamera.position.y, hits[0].point.y + 1.8, 0.2);
+          }
+        }
+      }
+
+      renderer.render(scene, activeCamera);
+    }
+    animate();
+  <\/script>
+</body>
+</html>`;
+    }
+
+    function downloadBlob(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    }
+
+    function exportWebHtml() {
+      const rawName = document.getElementById('export-game-name').value.trim() || 'MonJeu3D';
+      const safeFile = rawName.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const html = buildPlayableHtml(rawName);
+      downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${safeFile}.html`);
+      document.getElementById('export-modal').classList.remove('open');
+      logConsole(`Jeu exporté pour navigateur : ${safeFile}.html`, 'ok');
+    }
+
+    async function exportPcZip() {
+      if (typeof JSZip === 'undefined') {
+        logConsole('JSZip non chargé, export HTML simple utilisé.', 'warn');
+        exportWebHtml();
+        return;
+      }
+
+      const rawName = document.getElementById('export-game-name').value.trim() || 'MonJeu3D';
+      const safeFile = rawName.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const html = buildPlayableHtml(rawName);
+
+      const zip = new JSZip();
+      zip.file('game.html', html);
+
+      // Windows Desktop Launcher (launches in frameless App Window via Edge or Chrome)
+      const batScript = `@echo off
+title ${rawName}
+cd /d "%~dp0"
+where msedge >nul 2>nul
+if %errorlevel%==0 (
+  start "" msedge --app="%~dp0game.html" --start-maximized
+  exit /b
+)
+where chrome >nul 2>nul
+if %errorlevel%==0 (
+  start "" chrome --app="%~dp0game.html" --start-maximized
+  exit /b
+)
+start "" "%~dp0game.html"
+`;
+      zip.file('Jouer_sur_PC.bat', batScript.replace(/\n/g, '\r\n'));
+
+      // Mac / Linux Launcher
+      const shScript = `#!/bin/bash
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if command -v google-chrome >/dev/null 2>&1; then
+  google-chrome --app="file://$DIR/game.html" --start-maximized &
+elif command -v chromium >/dev/null 2>&1; then
+  chromium --app="file://$DIR/game.html" --start-maximized &
+elif [ "$(uname)" = "Darwin" ]; then
+  open "$DIR/game.html"
+else
+  xdg-open "$DIR/game.html"
+fi
+`;
+      zip.file('Jouer_Mac_Linux.sh', shScript);
+
+      // Electron project to compile a native .exe
+      const elecFolder = zip.folder('projet-exe-electron');
+      elecFolder.file('game.html', html);
+      elecFolder.file('package.json', JSON.stringify({
+        name: safeFile.toLowerCase(),
+        version: '1.0.0',
+        main: 'main.js',
+        scripts: {
+          start: 'electron .',
+          build: 'electron-builder --win'
+        },
+        devDependencies: {
+          electron: '^33.0.0',
+          'electron-builder': '^25.1.8'
+        }
+      }, null, 2));
+
+      elecFolder.file('main.js', `const { app, BrowserWindow } = require('electron');
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1280,
+    height: 720,
+    autoHideMenuBar: true,
+    title: ${JSON.stringify(rawName)}
+  });
+  win.loadFile('game.html');
+}
+app.whenReady().then(createWindow);
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+`);
+
+      elecFolder.file('LISEZMOI.txt',
+`=== COMMENT JOUER SUR PC OU CREER UN .EXE ===
+
+1. LANCEMENT DIRECT SUR PC (Sans installation) :
+   Double-cliquez sur "Jouer_sur_PC.bat" (Windows) ou "Jouer_Mac_Linux.sh" (Mac/Linux).
+   Le jeu s'ouvrira dans une fenêtre d'application dédiée sans barre d'adresse.
+
+2. CREER UN VERITABLE FICHIER .EXE DISTRIBUABLE (avec Node.js) :
+   Ouvrez un terminal dans le dossier "projet-exe-electron" puis tapez :
+     npm install
+     npm start        (pour tester)
+     npm run build    (génère le .exe dans le dossier dist/)
+`);
+
+      const content = await zip.generateAsync({ type: 'blob' });
+      downloadBlob(content, `${safeFile}-PC.zip`);
+      document.getElementById('export-modal').classList.remove('open');
+      logConsole(`Package PC exporté : ${safeFile}-PC.zip`, 'ok');
+    }
+
+    // =========================================================================
+    // RUN / STOP GAME MODE
+    // =========================================================================
+    function toggleRunStop() {
+      if (!state.isPlaying) startGame();
+      else stopGame();
+    }
+
+    function startGame() {
+      const mainCamGo =
+        state.gameObjects.find(g => g.type === 'camera' && g.meta.isMain && g.active) ||
+        state.gameObjects.find(g => g.type === 'camera' && g.active);
+
+      if (!mainCamGo) {
+        logConsole('Aucune caméra active trouvée ! Ajoutez une caméra avant de lancer le jeu.', 'err');
+        return;
+      }
+
+      state.playState.snapshot = state.gameObjects.map(g => ({
+        id: g.id,
+        pos: g.object3D.position.clone(),
+        rot: g.object3D.rotation.clone(),
+        scl: g.object3D.scale.clone()
+      }));
+
+      state.isPlaying = true;
+      state.focusAnim.active = false;
+      state.playState.activeCameraId = mainCamGo.id;
+      setSculptTool('none');
+
+      const euler = new THREE.Euler().setFromQuaternion(mainCamGo.object3D.quaternion, 'YXZ');
+      state.playState.yaw = euler.y;
+      state.playState.pitch = euler.x;
+
+      editorOnlyGroup.visible = false;
+      gizmoHelper.visible = false;
+      transformControls.detach();
+      orbitControls.enabled = false;
+      canvas.style.cursor = 'crosshair';
+      state.gameObjects.forEach(g => {
+        if (g.meta.visualGroup) g.meta.visualGroup.visible = false;
+      });
+
+      const btn = document.getElementById('btn-run-stop');
+      btn.textContent = '⏹ STOP';
+      btn.classList.add('running');
+      const pill = document.getElementById('viewport-mode-pill');
+      pill.textContent = `▶ MODE JEU (${mainCamGo.name})`;
+      pill.classList.add('play');
+      document.getElementById('hand-pill').style.display = 'none';
+      document.getElementById('shortcuts-hint').style.display = 'none';
+      document.getElementById('play-hud').classList.add('visible');
+      document.getElementById('cam-pip-label').style.display = 'none';
+
+      logConsole(`Jeu démarré sur la caméra "${mainCamGo.name}"`, 'ok');
+    }
+
+    function stopGame() {
+      state.isPlaying = false;
+      state.playState.keys = {};
+      state.playState.isLooking = false;
+
+      state.playState.snapshot.forEach(snap => {
+        const go = getGameObjectById(snap.id);
+        if (go) {
+          go.object3D.position.copy(snap.pos);
+          go.object3D.rotation.copy(snap.rot);
+          go.object3D.scale.copy(snap.scl);
+        }
+      });
+
+      editorOnlyGroup.visible = true;
+      gizmoHelper.visible = true;
+      orbitControls.enabled = true;
+      state.gameObjects.forEach(g => {
+        if (g.meta.visualGroup) g.meta.visualGroup.visible = true;
+      });
+
+      setEditorTool(state.editorTool);
+
+      const btn = document.getElementById('btn-run-stop');
+      btn.textContent = '▶ RUN';
+      btn.classList.remove('running');
+      const pill = document.getElementById('viewport-mode-pill');
+      pill.textContent = '🛠 MODE ÉDITEUR';
+      pill.classList.remove('play');
+      document.getElementById('shortcuts-hint').style.display = 'block';
+      document.getElementById('play-hud').classList.remove('visible');
+
+      renderInspector();
+      logConsole('Jeu arrêté — retour en mode Éditeur');
+    }
+
+    function updatePlayMode(dt) {
+      const camGo = getGameObjectById(state.playState.activeCameraId);
+      if (!camGo) return;
+      const cam = camGo.object3D;
+      const speed = (camGo.meta.moveSpeed || 8) * dt;
+      const keys = state.playState.keys;
+
+      const euler = new THREE.Euler(state.playState.pitch, state.playState.yaw, 0, 'YXZ');
+      cam.quaternion.setFromEuler(euler);
+
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+      const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
+
+      if (camGo.meta.controlMode === 'fps_terrain') {
+        forward.y = 0; forward.normalize();
+        right.y = 0; right.normalize();
+      }
+
+      if (keys['key_w'] || keys['key_z'] || keys['ArrowUp']) cam.position.addScaledVector(forward, speed);
+      if (keys['key_s'] || keys['ArrowDown']) cam.position.addScaledVector(forward, -speed);
+      if (keys['key_d'] || keys['ArrowRight']) cam.position.addScaledVector(right, speed);
+      if (keys['key_a'] || keys['key_q'] || keys['ArrowLeft']) cam.position.addScaledVector(right, -speed);
+
+      if (camGo.meta.controlMode === 'free') {
+        if (keys['Space']) cam.position.y += speed;
+        if (keys['ShiftLeft'] || keys['ShiftRight']) cam.position.y -= speed;
+      } else {
+        const terrains = state.gameObjects.filter(g => g.type === 'terrain' && g.active).map(g => g.object3D);
+        if (terrains.length > 0) {
+          const downRay = new THREE.Raycaster(
+            new THREE.Vector3(cam.position.x, cam.position.y + 50, cam.position.z),
+            new THREE.Vector3(0, -1, 0)
+          );
+          const hits = downRay.intersectObjects(terrains, false);
+          if (hits.length > 0) {
+            const targetY = hits[0].point.y + 1.8;
+            cam.position.y = THREE.MathUtils.lerp(cam.position.y, targetY, 0.2);
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // VIEWPORT INTERACTION (SELECTION, SCULPT, HAND PAN, PLAY LOOK, DRAG-DROP)
+    // =========================================================================
+    let pointerDownPos = { x: 0, y: 0 };
+
+    canvas.addEventListener('pointerdown', (e) => {
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+
+      if (state.isPlaying) {
+        state.playState.isLooking = true;
+        return;
+      }
+
+      if (state.editorTool === 'hand' && e.button === 0) {
+        canvas.style.cursor = 'grabbing';
+        return;
+      }
+
+      if (e.button === 0 && state.sculpt.tool !== 'none') {
+        isSculpting = true;
+        orbitControls.enabled = false;
+        sculptTerrainAt(e.clientX, e.clientY);
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (state.isPlaying && state.playState.isLooking) {
+        state.playState.yaw -= e.movementX * 0.003;
+        state.playState.pitch = THREE.MathUtils.clamp(
+          state.playState.pitch - e.movementY * 0.003,
+          -Math.PI / 2 + 0.05,
+          Math.PI / 2 - 0.05
+        );
+        return;
+      }
+
+      if (isSculpting) {
+        sculptTerrainAt(e.clientX, e.clientY);
+      }
+    });
+
+    window.addEventListener('pointerup', (e) => {
+      if (state.isPlaying) {
+        state.playState.isLooking = false;
+        return;
+      }
+
+      if (state.editorTool === 'hand') {
+        canvas.style.cursor = 'grab';
+        return;
+      }
+
+      if (isSculpting) {
+        isSculpting = false;
+        orbitControls.enabled = true;
+        return;
+      }
+
+      const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      if (e.button === 0 && moved < 5 && !transformControls.dragging && e.target === canvas) {
+        const rect = canvas.getBoundingClientRect();
+        pointerNDC.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointerNDC.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+        raycaster.setFromCamera(pointerNDC, editorCamera);
+        const roots = state.gameObjects.map(g => g.object3D);
+        const hits = raycaster.intersectObjects(roots, true);
+
+        if (hits.length > 0) {
+          let obj = hits[0].object;
+          while (obj && !obj.userData.gameObjectId) {
+            obj = obj.parent;
+          }
+          if (obj && obj.userData.gameObjectId) {
+            selectGameObject(obj.userData.gameObjectId);
+          }
+        }
+      }
+    });
+
+    // Keyboard shortcuts (layout-independent via e.key for Q/W/E/R/F/X)
+    window.addEventListener('keydown', (e) => {
+      if (state.isPlaying) {
+        state.playState.keys[e.code] = true;
+        state.playState.keys['key_' + e.key.toLowerCase()] = true;
+        if (e.code === 'Escape') stopGame();
+        return;
+      }
+
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+
+      const k = e.key.toLowerCase();
+      if (k === 'q') setEditorTool('hand');
+      else if (k === 'w') setEditorTool('translate');
+      else if (k === 'e') setEditorTool('rotate');
+      else if (k === 'r') setEditorTool('scale');
+      else if (k === 'f') focusSelectedObject();
+      else if (k === 'x') toggleGizmoSpace();
+      else if (e.code === 'Delete' && state.selectedId) deleteGameObject(state.selectedId);
+    });
+
+    window.addEventListener('keyup', (e) => {
+      state.playState.keys[e.code] = false;
+      state.playState.keys['key_' + e.key.toLowerCase()] = false;
+    });
+
+    // Drag & Drop Files on Viewport
+    const dropOverlay = document.getElementById('drop-overlay');
+    viewportWrapper.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropOverlay.classList.add('active');
+    });
+    viewportWrapper.addEventListener('dragleave', () => {
+      dropOverlay.classList.remove('active');
+    });
+    viewportWrapper.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropOverlay.classList.remove('active');
+      const files = Array.from(e.dataTransfer.files);
+      handleModelFiles(files);
+      handleTextureFiles(files);
+    });
+
+    // =========================================================================
+    // TOOLBAR, MODAL & UI BINDINGS
+    // =========================================================================
+    function toggleGizmoSpace() {
+      const next = transformControls.space === 'world' ? 'local' : 'world';
+      transformControls.setSpace(next);
+      document.getElementById('btn-space-toggle').textContent = next === 'world' ? '🌐 World' : '📍 Local';
+    }
+
+    document.getElementById('btn-mode-hand').onclick = () => setEditorTool('hand');
+    document.getElementById('btn-mode-translate').onclick = () => setEditorTool('translate');
+    document.getElementById('btn-mode-rotate').onclick = () => setEditorTool('rotate');
+    document.getElementById('btn-mode-scale').onclick = () => setEditorTool('scale');
+    document.getElementById('btn-space-toggle').onclick = toggleGizmoSpace;
+    document.getElementById('btn-focus-obj').onclick = focusSelectedObject;
+
+    document.getElementById('btn-add-cube').onclick = () => createPrimitive('cube');
+    document.getElementById('btn-add-sphere').onclick = () => createPrimitive('sphere');
+    document.getElementById('btn-add-terrain').onclick = () => createTerrain();
+    document.getElementById('btn-add-camera').onclick = () => createGameCamera();
+    document.getElementById('btn-add-light').onclick = () => createDirectionalLight();
+
+    document.getElementById('input-import-model').onchange = (e) => {
+      handleModelFiles(e.target.files);
+      e.target.value = '';
+    };
+    document.getElementById('input-import-texture').onchange = (e) => {
+      handleTextureFiles(e.target.files);
+      e.target.value = '';
+    };
+
+    document.getElementById('btn-run-stop').onclick = toggleRunStop;
+
+    // Export Modal bindings
+    const exportModal = document.getElementById('export-modal');
+    document.getElementById('btn-open-export').onclick = () => exportModal.classList.add('open');
+    document.getElementById('btn-close-export').onclick = () => exportModal.classList.remove('open');
+    exportModal.onclick = (e) => {
+      if (e.target === exportModal) exportModal.classList.remove('open');
+    };
+    document.getElementById('btn-do-export-web').onclick = exportWebHtml;
+    document.getElementById('btn-do-export-pc').onclick = exportPcZip;
+
+    // Bottom tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const tab = btn.dataset.tab;
+        document.getElementById('bottom-assets-tab').style.display = tab === 'assets' ? 'block' : 'none';
+        document.getElementById('bottom-console-tab').style.display = tab === 'console' ? 'block' : 'none';
+      };
+    });
+
+    // =========================================================================
+    // RESIZE & MAIN LOOP
+    // =========================================================================
+    function handleResize() {
+      const w = viewportWrapper.clientWidth;
+      const h = viewportWrapper.clientHeight;
+      if (w === 0 || h === 0) return;
+
+      renderer.setSize(w, h, false);
+      editorCamera.aspect = w / h;
+      editorCamera.updateProjectionMatrix();
+
+      state.gameObjects.forEach(g => {
+        if (g.type === 'camera') {
+          g.object3D.aspect = w / h;
+          g.object3D.updateProjectionMatrix();
+        }
+      });
+    }
+    window.addEventListener('resize', handleResize);
+    new ResizeObserver(handleResize).observe(viewportWrapper);
+
+    const clock = new THREE.Clock();
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05);
+
+      const w = viewportWrapper.clientWidth;
+      const h = viewportWrapper.clientHeight;
+      if (w === 0 || h === 0) return;
+
+      if (!state.isPlaying) {
+        // Smooth camera Focus animation (F key)
+        if (state.focusAnim.active) {
+          state.focusAnim.progress = Math.min(1, state.focusAnim.progress + dt * 4.5);
+          const t = 1 - Math.pow(1 - state.focusAnim.progress, 3); // easeOutCubic
+          editorCamera.position.lerpVectors(state.focusAnim.startPos, state.focusAnim.endPos, t);
+          orbitControls.target.lerpVectors(state.focusAnim.startTarget, state.focusAnim.endTarget, t);
+          if (state.focusAnim.progress >= 1) state.focusAnim.active = false;
+        }
+
+        orbitControls.update();
+        state.gameObjects.forEach(g => {
+          if (g.type === 'camera' && g.meta.cameraHelper) {
+            g.meta.cameraHelper.update();
+          }
+        });
+
+        renderer.setScissorTest(false);
+        renderer.setViewport(0, 0, w, h);
+        renderer.render(scene, editorCamera);
+
+        // Picture-in-Picture Camera Preview
+        const sel = getGameObjectById(state.selectedId);
+        if (sel && sel.type === 'camera') {
+          const pipW = 220;
+          const pipH = 135;
+          const pad = 12;
+
+          editorOnlyGroup.visible = false;
+          gizmoHelper.visible = false;
+          if (sel.meta.visualGroup) sel.meta.visualGroup.visible = false;
+
+          renderer.setScissorTest(true);
+          renderer.setScissor(w - pipW - pad, pad, pipW, pipH);
+          renderer.setViewport(w - pipW - pad, pad, pipW, pipH);
+          renderer.clearDepth();
+          renderer.render(scene, sel.object3D);
+          renderer.setScissorTest(false);
+
+          editorOnlyGroup.visible = true;
+          gizmoHelper.visible = true;
+          if (sel.meta.visualGroup) sel.meta.visualGroup.visible = true;
+        }
+      } else {
+        updatePlayMode(dt);
+        const camGo = getGameObjectById(state.playState.activeCameraId);
+        if (camGo) {
+          renderer.setScissorTest(false);
+          renderer.setViewport(0, 0, w, h);
+          renderer.render(scene, camGo.object3D);
+        }
+      }
+    }
+
+    // =========================================================================
+    // INIT STARTER SCENE
+    // =========================================================================
+    initBuiltInTextures();
+    renderAssets();
+
+    createDirectionalLight();
+    createTerrain();
+    createPrimitive('cube');
+    createGameCamera(new THREE.Vector3(0, 4, 12), true);
+
+    handleResize();
+    animate();
+    logConsole('NovaEngine 3D initialisé. Raccourcis : Q (Main), W/E/R (Gizmos), F (Focus).', 'ok');
+  </script>
+</body>
+</html>
