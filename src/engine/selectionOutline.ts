@@ -248,18 +248,22 @@ export class SelectionOutlineManager {
       }
 
       // Standard Mesh, FBX/OBJ Model or Sub-Part ('partition'), and Terrain
-      go.object3D.traverse((c) => {
+      const visitOutlineNode = (node: THREE.Object3D) => {
         if (
-          c instanceof THREE.Mesh &&
-          !c.userData?.editorOnly &&
-          !c.userData?.isColliderVisualizer &&
-          !c.userData?.colliderHandle
+          node instanceof THREE.Mesh &&
+          !node.userData?.editorOnly &&
+          !node.userData?.isColliderVisualizer &&
+          !node.userData?.colliderHandle
         ) {
-          c.layers.enable(layer);
+          node.layers.enable(layer);
           if (isPrimary) primaryCount++;
           else secondaryCount++;
         }
-      });
+        for (const child of node.children) {
+          visitOutlineNode(child);
+        }
+      };
+      visitOutlineNode(go.object3D);
     }
 
     this.hasPrimary = primaryCount > 0;

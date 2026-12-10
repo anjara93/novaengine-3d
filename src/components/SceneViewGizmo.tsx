@@ -15,6 +15,9 @@ interface SceneViewGizmoProps {
   onSelectAxis: (axis: AxisViewId) => void;
   onToggleAxisPair: (posAxis: '+x' | '+y' | '+z', negAxis: '-x' | '-y' | '-z') => void;
   onReset3D: () => void;
+  onOrbitDrag?: (deltaX: number, deltaY: number) => void;
+  onOrbitStart?: () => void;
+  onOrbitEnd?: () => void;
 }
 
 interface AxisSpec {
@@ -99,6 +102,9 @@ export function SceneViewGizmo({
   onSelectAxis,
   onToggleAxisPair,
   onReset3D,
+  onOrbitDrag,
+  onOrbitStart,
+  onOrbitEnd,
 }: SceneViewGizmoProps) {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const groupRefs = useRef<Record<string, SVGGElement | null>>({});
@@ -107,6 +113,51 @@ export function SceneViewGizmo({
   const textRefs = useRef<Record<string, SVGTextElement | null>>({});
   const centerGroupRef = useRef<SVGGElement | null>(null);
   const lastQuatRef = useRef(new THREE.Quaternion(NaN, NaN, NaN, NaN));
+  const suppressClickRef = useRef(false);
+
+  const handleCirclePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    if (e.button !== 0 || !onOrbitDrag) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let lastX = startX;
+    let lastY = startY;
+    let dragging = false;
+
+    const onWinMove = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
+      if (!dragging && dist >= 3) {
+        dragging = true;
+        suppressClickRef.current = true;
+        onOrbitStart?.();
+      }
+      if (dragging) {
+        const dx = ev.clientX - lastX;
+        const dy = ev.clientY - lastY;
+        lastX = ev.clientX;
+        lastY = ev.clientY;
+        if (dx !== 0 || dy !== 0) {
+          onOrbitDrag(dx, dy);
+        }
+      }
+    };
+
+    const onWinUp = () => {
+      window.removeEventListener('pointermove', onWinMove);
+      window.removeEventListener('pointerup', onWinUp);
+      window.removeEventListener('pointercancel', onWinUp);
+      if (dragging) {
+        onOrbitEnd?.();
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    window.addEventListener('pointermove', onWinMove);
+    window.addEventListener('pointerup', onWinUp);
+    window.addEventListener('pointercancel', onWinUp);
+  };
 
   useImperativeHandle(
     gizmoRef,
@@ -209,7 +260,9 @@ export function SceneViewGizmo({
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div
-        className={`relative w-[88px] h-[88px] rounded-full bg-[#181a1f]/85 border shadow-lg transition-colors ${
+        onPointerDown={handleCirclePointerDown}
+        title="Cliquer-glisser pour orienter la vue · Cliquer un axe pour aligner"
+        className={`relative w-[88px] h-[88px] rounded-full bg-[#181a1f]/85 border shadow-lg transition-colors cursor-grab active:cursor-grabbing ${
           isPreciseOrtho ? 'border-sky-500/80' : 'border-[#32363f]'
         }`}
       >
@@ -223,6 +276,7 @@ export function SceneViewGizmo({
             ref={centerGroupRef}
             onClick={(e) => {
               e.stopPropagation();
+              if (suppressClickRef.current) return;
               onReset3D();
             }}
             className="cursor-pointer"
@@ -248,6 +302,7 @@ export function SceneViewGizmo({
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (suppressClickRef.current) return;
                   onSelectAxis(axis.id);
                 }}
                 className="cursor-pointer group"

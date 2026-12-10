@@ -77,7 +77,10 @@ export function createDefaultVolumeProfileComponent(): VolumeProfileComponent {
   };
 }
 
-export function getActiveVolumeProfile(objects: GameObjectData[]): VolumeProfileComponent | null {
+export function getActiveVolumeProfile(
+  objects: GameObjectData[],
+  activeCameraId?: number | null
+): VolumeProfileComponent | null {
   const candidates: VolumeProfileComponent[] = [];
   for (const object of objects) {
     if (!object.active) continue;
@@ -85,7 +88,7 @@ export function getActiveVolumeProfile(objects: GameObjectData[]): VolumeProfile
       if (
         component.kind === 'volume_profile' &&
         component.enabled &&
-        component.isGlobal
+        (component.isGlobal || (activeCameraId != null && object.id === activeCameraId))
       ) {
         candidates.push(component);
       }
@@ -93,6 +96,15 @@ export function getActiveVolumeProfile(objects: GameObjectData[]): VolumeProfile
   }
   candidates.sort((a, b) => b.priority - a.priority);
   return candidates[0] ?? null;
+}
+
+export function computeSkyDomeRadius(camera: THREE.Camera): number {
+  if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
+    const near = Math.max(0.05, Number.isFinite(camera.near) ? camera.near : 0.1);
+    const far = Math.max(near * 10, Number.isFinite(camera.far) ? camera.far : 500);
+    return THREE.MathUtils.clamp(far * 0.65, Math.max(10, near * 4), 800);
+  }
+  return 325;
 }
 
 const COLOR_GRADE_SHADER = {
@@ -247,7 +259,11 @@ export class VolumeProfileRuntime {
   private lastWidth = 0;
   private lastHeight = 0;
   private lastMsaa = -1;
-  private lastProfile: VolumeProfileSettings | null | undefined;
+  private lastFogKey = '__init__';
+  private readonly skyHorizonBg = new THREE.Color('#c4d9ec');
+  private readonly skyWorldPos = new THREE.Vector3();
+  private readonly sunLightPos = new THREE.Vector3();
+  private readonly sunTargetPos = new THREE.Vector3();
 
   constructor(
     renderer: THREE.WebGLRenderer,
@@ -283,18 +299,25 @@ export class VolumeProfileRuntime {
       depthTest: false,
       toneMapped: false,
     });
-    this.sky = new THREE.Mesh(new THREE.SphereGeometry(800, 32, 20), this.skyMaterial);
+    this.sky = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 24), this.skyMaterial);
     this.sky.frustumCulled = false;
     this.sky.renderOrder = -1000;
     this.sky.visible = false;
     this.scene.add(this.sky);
   }
 
-  private applySceneSettings(profile: VolumeProfileSettings | null, camera: THREE.Camera): void {
+  private applySceneSettings(
+    profile: VolumeProfileSettings | null,
+    camera: THREE.Camera,
+    sunLight: THREE.DirectionalLight | null = null
+  ): void {
     if (!profile) {
       this.sky.visible = false;
       this.scene.background = this.baseBackground ? this.baseBackground.clone() : new THREE.Color(0x181c24);
-      this.scene.fog = this.baseFog ? this.baseFog.clone() : null;
+      if (this.lastFogKey !== '__base__') {
+        this.scene.fog = this.baseFog ? this.baseFog.clone() : null;
+        this.lastFogKey = '__base__';
+      }
       this.hemiLight.intensity = this.baseHemiIntensity;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1.08;
@@ -304,8 +327,13 @@ export class VolumeProfileRuntime {
     const sky = profile.sky;
     this.sky.visible = sky.enabled;
     if (sky.enabled) {
-      this.scene.background = null;
-      this.sky.position.copy(camera.position);
+      this.skyHorizonBg.set(sky.horizonColor);
+      this.scene.background = this.skyHorizonBg;
+      camera.updateMatrixWorld(true);
+      camera.getWorldPosition(this.skyWorldPos);
+      this.sky.position.copy(this.skyWorldPos);
+      this.sky.scale.setScalar(computeSkyDomeRadius(camera));
+      this.sky.updateMatrixWorld(true);
       this.skyMaterial.uniforms.zenithColor.value.set(sky.zenithColor);
       this.skyMaterial.uniforms.horizonColor.value.set(sky.horizonColor);
       this.skyMaterial.uniforms.groundColor.value.set(sky.groundColor);
@@ -314,6 +342,13 @@ export class VolumeProfileRuntime {
       this.skyMaterial.uniforms.sunDiscSize.value = sky.sunDiscSize;
       this.skyMaterial.uniforms.sunDiscIntensity.value = sky.sunDiscIntensity;
       this.skyMaterial.uniforms.sunGlow.value = sky.sunGlow;
+      if (sunLight) {
+        sunLight.getWorldPosition(this.sunLightPos);
+        sunLight.target.getWorldPosition(this.sunTargetPos);
+        this.skyMaterial.uniforms.sunDirection.value
+          .subVectors(this.sunLightPos, this.sunTargetPos)
+          .normalize();
+      }
     } else {
       this.scene.background = this.baseBackground ? this.baseBackground.clone() : new THREE.Color(0x181c24);
     }
@@ -323,9 +358,14 @@ export class VolumeProfileRuntime {
     if (profile.fog.enabled) {
       const fogColor = profile.fog.useSkyHorizonColor && sky.enabled ? sky.horizonColor : profile.fog.color;
       const density = THREE.MathUtils.clamp(profile.fog.density, 0, 0.08);
-      this.scene.fog = new THREE.FogExp2(fogColor, density);
-    } else {
+      const nextFogKey = `${fogColor}|${density}`;
+      if (this.lastFogKey !== nextFogKey) {
+        this.scene.fog = new THREE.FogExp2(fogColor, density);
+        this.lastFogKey = nextFogKey;
+      }
+    } else if (this.lastFogKey !== '__none__') {
       this.scene.fog = this.baseFog ? this.baseFog.clone() : null;
+      this.lastFogKey = '__none__';
     }
 
     const mode: ToneMappingMode = profile.tonemapping.enabled ? profile.tonemapping.mode : 'aces';
@@ -338,6 +378,14 @@ export class VolumeProfileRuntime {
           : THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure =
       Math.pow(2, profile.exposure.enabled ? profile.exposure.compensation : 0);
+  }
+
+  syncCameraFrame(
+    profileComponent: VolumeProfileComponent | null,
+    camera: THREE.Camera,
+    sunLight: THREE.DirectionalLight | null = null
+  ): void {
+    this.applySceneSettings(profileComponent?.profile ?? null, camera, sunLight);
   }
 
   private hasPostEffects(profile: VolumeProfileSettings): boolean {
@@ -395,18 +443,7 @@ export class VolumeProfileRuntime {
     sunLight: THREE.DirectionalLight | null = null
   ): boolean {
     const profile = profileComponent?.profile ?? null;
-    if (profile !== this.lastProfile) {
-      this.applySceneSettings(profile, camera);
-      this.lastProfile = profile;
-    }
-    if (profile?.sky.enabled) {
-      this.sky.position.copy(camera.position);
-      if (sunLight) {
-        const lightPosition = sunLight.getWorldPosition(new THREE.Vector3());
-        const targetPosition = sunLight.target.getWorldPosition(new THREE.Vector3());
-        this.skyMaterial.uniforms.sunDirection.value.subVectors(lightPosition, targetPosition).normalize();
-      }
-    }
+    this.applySceneSettings(profile, camera, sunLight);
     if (!profile || !this.hasPostEffects(profile) || width <= 0 || height <= 0) {
       return false;
     }
@@ -426,6 +463,18 @@ export class VolumeProfileRuntime {
       this.composer.setSize(width, height);
       this.lastWidth = width;
       this.lastHeight = height;
+    }
+
+    if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
+      camera.updateProjectionMatrix();
+      const ssaoUniforms = this.ssaoPass.ssaoMaterial.uniforms;
+      ssaoUniforms['cameraNear'].value = camera.near;
+      ssaoUniforms['cameraFar'].value = camera.far;
+      ssaoUniforms['cameraProjectionMatrix'].value.copy(camera.projectionMatrix);
+      ssaoUniforms['cameraInverseProjectionMatrix'].value.copy(camera.projectionMatrixInverse);
+      const depthUniforms = this.ssaoPass.depthRenderMaterial.uniforms;
+      depthUniforms['cameraNear'].value = camera.near;
+      depthUniforms['cameraFar'].value = camera.far;
     }
 
     const q = profile.quality.msaa;
@@ -456,8 +505,11 @@ export class VolumeProfileRuntime {
     bokehUniforms['focus'].value = Math.max(0.1, profile.depthOfField.focusDistance);
     bokehUniforms['aperture'].value = THREE.MathUtils.clamp(profile.depthOfField.aperture, 0.001, 0.1);
     bokehUniforms['maxblur'].value = THREE.MathUtils.clamp(profile.depthOfField.maxBlur, 0, 0.05);
-    bokehUniforms['nearClip'].value = perspectiveCamera.near;
-    bokehUniforms['farClip'].value = perspectiveCamera.far;
+    if (camera instanceof THREE.PerspectiveCamera) {
+      bokehUniforms['aspect'].value = perspectiveCamera.aspect;
+      bokehUniforms['nearClip'].value = perspectiveCamera.near;
+      bokehUniforms['farClip'].value = perspectiveCamera.far;
+    }
 
     this.colorPass.enabled = (
       profile.whiteBalance.enabled ||

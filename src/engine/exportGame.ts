@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import JSZip from 'jszip';
-import type { EngineComponent, GameObjectData, SunSettings, VolumeProfileComponent } from '../types/engine';
+import type {
+  CameraTpsComponent,
+  CarControllerComponent,
+  EngineComponent,
+  GameObjectData,
+  SunSettings,
+  VolumeProfileComponent,
+} from '../types/engine';
 import { DEFAULT_SUN_SETTINGS } from './volumeProfile';
 import { bakeTerrainSplatmapToCanvas } from './terrainSystem';
 
@@ -35,6 +42,24 @@ interface SerializedSunEntry {
   settings: SunSettings;
 }
 
+interface SerializedCarControllerEntry {
+  uuid: string;
+  component: Omit<
+    CarControllerComponent,
+    'frontLeftWheelId' | 'frontRightWheelId' | 'rearLeftWheelId' | 'rearRightWheelId'
+  >;
+  frontLeftWheelUuid: string | null;
+  frontRightWheelUuid: string | null;
+  rearLeftWheelUuid: string | null;
+  rearRightWheelUuid: string | null;
+}
+
+interface SerializedCameraTpsEntry {
+  uuid: string;
+  targetUuid: string | null;
+  component: Omit<CameraTpsComponent, 'targetGoId'>;
+}
+
 export function serializeProjectForExport(
   scene: THREE.Scene,
   hemiLight: THREE.HemisphereLight,
@@ -57,7 +82,10 @@ export function serializeProjectForExport(
   const colliders: SerializedColliderEntry[] = [];
   const volumeProfiles: SerializedVolumeProfileEntry[] = [];
   const sunLights: SerializedSunEntry[] = [];
+  const carControllers: SerializedCarControllerEntry[] = [];
+  const cameraTpsList: SerializedCameraTpsEntry[] = [];
   const origUuidToClone = new Map<string, THREE.Object3D>();
+  const origIdToCloneUuid = new Map<number, string>();
 
   gameObjects.forEach((go) => {
     if (!go.active || go.parentId) return;
@@ -87,6 +115,12 @@ export function serializeProjectForExport(
   gameObjects.forEach((go) => {
     if (!go.active) return;
     const cloned = origUuidToClone.get(go.object3D.uuid);
+    if (cloned) origIdToCloneUuid.set(go.id, cloned.uuid);
+  });
+
+  gameObjects.forEach((go) => {
+    if (!go.active) return;
+    const cloned = origUuidToClone.get(go.object3D.uuid);
     if (!cloned) return;
 
     if (go.type === 'camera') {
@@ -98,16 +132,42 @@ export function serializeProjectForExport(
         moveSpeed: go.meta.moveSpeed || 9,
       });
     }
-    if (go.components.some((component) => component.kind !== 'volume_profile')) {
+    const physicsCols = go.components.filter(
+      (component) => component.kind === 'box_collider' || component.kind === 'mesh_collider'
+    );
+    if (physicsCols.length > 0) {
       colliders.push({
         uuid: cloned.uuid,
         name: go.name,
-        components: go.components.filter((component) => component.kind !== 'volume_profile'),
+        components: physicsCols,
       });
     }
     for (const component of go.components) {
       if (component.kind === 'volume_profile') {
         volumeProfiles.push({ uuid: cloned.uuid, component });
+      } else if (component.kind === 'car_controller') {
+        const {
+          frontLeftWheelId,
+          frontRightWheelId,
+          rearLeftWheelId,
+          rearRightWheelId,
+          ...rest
+        } = component;
+        carControllers.push({
+          uuid: cloned.uuid,
+          component: rest,
+          frontLeftWheelUuid: frontLeftWheelId ? origIdToCloneUuid.get(frontLeftWheelId) ?? null : null,
+          frontRightWheelUuid: frontRightWheelId ? origIdToCloneUuid.get(frontRightWheelId) ?? null : null,
+          rearLeftWheelUuid: rearLeftWheelId ? origIdToCloneUuid.get(rearLeftWheelId) ?? null : null,
+          rearRightWheelUuid: rearRightWheelId ? origIdToCloneUuid.get(rearRightWheelId) ?? null : null,
+        });
+      } else if (component.kind === 'camera_tps') {
+        const { targetGoId, ...rest } = component;
+        cameraTpsList.push({
+          uuid: cloned.uuid,
+          targetUuid: targetGoId ? origIdToCloneUuid.get(targetGoId) ?? null : null,
+          component: rest,
+        });
       }
     }
     if (go.type === 'light' && cloned instanceof THREE.DirectionalLight) {
@@ -135,6 +195,8 @@ export function serializeProjectForExport(
     colliders,
     volumeProfiles,
     sunLights,
+    carControllers,
+    cameraTpsList,
   };
 }
 
@@ -166,53 +228,9 @@ export function buildPlayableHtml(
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #09090b; color: #f4f4f5; font-family: system-ui, Segoe UI, sans-serif; overflow: hidden; height: 100vh; }
     canvas { display: block; width: 100vw; height: 100vh; }
-    #overlay {
-      position: fixed; inset: 0; background: rgba(9, 9, 11, 0.82);
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
-      gap: 16px; z-index: 10; text-align: center; padding: 20px;
-    }
-    #overlay.hidden { display: none; }
-    h1 { font-size: 32px; letter-spacing: 1px; color: #60a5fa; }
-    .controls-box {
-      background: rgba(39, 39, 42, 0.9); border: 1px solid #3f3f46; border-radius: 10px;
-      padding: 14px 22px; font-size: 13px; line-height: 1.8; color: #d4d4d8;
-    }
-    .btn {
-      background: #22c55e; color: #052e16; border: none; border-radius: 8px;
-      padding: 12px 28px; font-size: 15px; font-weight: 700; cursor: pointer;
-    }
-    .btn:hover { background: #4ade80; }
-    #hud {
-      position: fixed; top: 12px; left: 12px; right: 12px; display: flex;
-      justify-content: space-between; align-items: center; pointer-events: none; z-index: 5;
-    }
-    .hud-pill {
-      background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(255,255,255,0.15);
-      padding: 6px 12px; border-radius: 8px; font-size: 12px; pointer-events: auto;
-    }
-    button.hud-pill { color: #fff; cursor: pointer; }
   </style>
 </head>
 <body>
-  <div id="hud">
-    <div class="hud-pill" id="cam-label">Caméra</div>
-    <div style="display:flex; gap:8px;">
-      <button class="hud-pill" id="btn-switch-cam" style="display:none;">Changer Caméra (C)</button>
-      <button class="hud-pill" id="btn-fullscreen">Plein écran</button>
-    </div>
-  </div>
-
-  <div id="overlay">
-    <h1>${safeTitle}</h1>
-    <div class="controls-box">
-      <div><b>ZQSD / WASD / Flèches</b> : Se déplacer</div>
-      <div><b>Souris</b> : Regarder autour (Cliquer pour verrouiller ou glisser)</div>
-      <div><b>Espace / Shift</b> : Monter / Descendre (Caméra libre)</div>
-      <div><b>ESC</b> : Pause</div>
-    </div>
-    <button class="btn" id="btn-play">▶ JOUER</button>
-  </div>
-
   <canvas id="game-canvas"></canvas>
 
   <script id="game-data" type="application/json">${safeJson}</script>
@@ -286,7 +304,6 @@ export function buildPlayableHtml(
       pitch = euler.x;
       activeCamera.aspect = window.innerWidth / window.innerHeight;
       activeCamera.updateProjectionMatrix();
-      document.getElementById('cam-label').textContent = activeCfg.name;
     }
     syncAnglesFromCam();
 
@@ -411,10 +428,11 @@ export function buildPlayableHtml(
           depthTest: false,
           toneMapped: false,
         });
-        sky = new THREE.Mesh(new THREE.SphereGeometry(800, 32, 20), skyMaterial);
+        sky = new THREE.Mesh(new THREE.SphereGeometry(1, 40, 24), skyMaterial);
         sky.frustumCulled = false;
         sky.renderOrder = -1000;
         scene.add(sky);
+        scene.background = new THREE.Color(volumeProfile.sky.horizonColor);
         if (hemiLight) {
           hemiLight.intensity = baseHemiIntensity * Math.max(0, volumeProfile.sky.ambientIntensity);
         }
@@ -540,8 +558,15 @@ export function buildPlayableHtml(
     }
 
     function renderWithVolumeProfile(timeSeconds) {
-      if (sky && volumeProfile?.sky?.enabled) sky.position.copy(activeCamera.position);
       const cameraWorld = activeCamera.getWorldPosition(new THREE.Vector3());
+      if (sky && volumeProfile?.sky?.enabled) {
+        const near = Math.max(0.05, activeCamera.near || 0.1);
+        const far = Math.max(near * 10, activeCamera.far || 500);
+        const skyRadius = THREE.MathUtils.clamp(far * 0.65, Math.max(10, near * 4), 800);
+        sky.position.copy(cameraWorld);
+        sky.scale.setScalar(skyRadius);
+        sky.updateMatrixWorld(true);
+      }
       for (const sun of sunRuntime) {
         if (!sun.settings.followCamera || !sun.settings.castShadow) continue;
         const targetWorld = cameraWorld.clone();
@@ -566,6 +591,13 @@ export function buildPlayableHtml(
         ssaoPass.camera = activeCamera;
         bokehPass.camera = activeCamera;
         bokehPass.scene = scene;
+        activeCamera.updateProjectionMatrix();
+        ssaoPass.ssaoMaterial.uniforms.cameraNear.value = activeCamera.near;
+        ssaoPass.ssaoMaterial.uniforms.cameraFar.value = activeCamera.far;
+        ssaoPass.ssaoMaterial.uniforms.cameraProjectionMatrix.value.copy(activeCamera.projectionMatrix);
+        ssaoPass.ssaoMaterial.uniforms.cameraInverseProjectionMatrix.value.copy(activeCamera.projectionMatrixInverse);
+        ssaoPass.depthRenderMaterial.uniforms.cameraNear.value = activeCamera.near;
+        ssaoPass.depthRenderMaterial.uniforms.cameraFar.value = activeCamera.far;
         ssaoPass.kernelRadius = THREE.MathUtils.clamp(
           (volumeProfile.ambientOcclusion?.radius || 2) * 3 *
           THREE.MathUtils.clamp(volumeProfile.ambientOcclusion?.intensity || 1, 0, 4),
@@ -597,18 +629,13 @@ export function buildPlayableHtml(
         bokehUniforms.focus.value = Math.max(0.1, volumeProfile.depthOfField?.focusDistance ?? 12);
         bokehUniforms.aperture.value = THREE.MathUtils.clamp(volumeProfile.depthOfField?.aperture ?? 0.025, 0.001, 0.1);
         bokehUniforms.maxblur.value = THREE.MathUtils.clamp(volumeProfile.depthOfField?.maxBlur ?? 0.012, 0, 0.05);
+        bokehUniforms.aspect.value = activeCamera.aspect;
         bokehUniforms.nearClip.value = activeCamera.near;
         bokehUniforms.farClip.value = activeCamera.far;
         composer.render();
       } else {
         renderer.render(scene, activeCamera);
       }
-    }
-
-    if (data.cameras.length > 1) {
-      const btnSwitch = document.getElementById('btn-switch-cam');
-      btnSwitch.style.display = 'inline-block';
-      btnSwitch.onclick = switchCamera;
     }
 
     function switchCamera() {
@@ -622,27 +649,81 @@ export function buildPlayableHtml(
 
     const keys = {};
     let isDraggingLook = false;
-    const overlay = document.getElementById('overlay');
 
-    document.getElementById('btn-play').onclick = () => {
-      overlay.classList.add('hidden');
-      if (canvas.requestPointerLock) {
-        try { canvas.requestPointerLock(); } catch {}
+    const carControllers = [];
+    const carExcludedSet = new Set();
+    for (const ccEntry of (data.carControllers || [])) {
+      if (!ccEntry.component.enabled) continue;
+      const carObj = scene.getObjectByProperty('uuid', ccEntry.uuid);
+      if (!carObj) continue;
+      carExcludedSet.add(carObj);
+      carObj.updateMatrixWorld(true);
+      const invCar = carObj.matrixWorld.clone().invert();
+      const wheelSpecs = [
+        { uuid: ccEntry.frontLeftWheelUuid, isFront: true },
+        { uuid: ccEntry.frontRightWheelUuid, isFront: true },
+        { uuid: ccEntry.rearLeftWheelUuid, isFront: false },
+        { uuid: ccEntry.rearRightWheelUuid, isFront: false },
+      ];
+      const wheels = [];
+      for (const spec of wheelSpecs) {
+        if (!spec.uuid) continue;
+        const wObj = scene.getObjectByProperty('uuid', spec.uuid);
+        if (!wObj) continue;
+        carExcludedSet.add(wObj);
+        wObj.updateMatrixWorld(true);
+        const lm = invCar.clone().multiply(wObj.matrixWorld);
+        const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3();
+        lm.decompose(pos, quat, scl);
+        wheels.push({ obj: wObj, isFront: spec.isFront, restLocalPos: pos, restLocalQuat: quat, currentOffsetY: 0 });
       }
-    };
+      const yEuler = new THREE.Euler().setFromQuaternion(carObj.quaternion, 'YXZ');
+      carControllers.push({
+        carObj,
+        comp: ccEntry.component,
+        wheels,
+        forwardSpeed: 0,
+        lateralSpeed: 0,
+        verticalSpeed: 0,
+        steerDeg: 0,
+        wheelSpinRad: 0,
+        pitchTilt: 0,
+        rollTilt: 0,
+        yawRad: yEuler.y,
+      });
+    }
 
-    document.getElementById('btn-fullscreen').onclick = () => {
-      if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
-      else document.exitFullscreen().catch(() => {});
-    };
+    const tpsStateMap = new Map();
+    for (const entry of (data.cameraTpsList || [])) {
+      if (!entry.component.enabled || !entry.targetUuid) continue;
+      const camObj = scene.getObjectByProperty('uuid', entry.uuid);
+      const targetObj = scene.getObjectByProperty('uuid', entry.targetUuid);
+      if (!camObj || !targetObj) continue;
+      tpsStateMap.set(entry.uuid, {
+        camObj,
+        targetObj,
+        comp: entry.component,
+        camPos: null,
+        lookAt: null,
+        followedYaw: null,
+        orbitYawOffset: 0,
+        orbitPitchOffset: 0,
+        baseFov: camObj.isPerspectiveCamera ? camObj.fov : 60,
+      });
+    }
 
     canvas.addEventListener('pointerdown', () => { isDraggingLook = true; });
     window.addEventListener('pointerup', () => { isDraggingLook = false; });
     window.addEventListener('pointermove', (e) => {
-      if (!overlay.classList.contains('hidden')) return;
       if (document.pointerLockElement === canvas || isDraggingLook) {
-        yaw -= e.movementX * 0.0028;
-        pitch = THREE.MathUtils.clamp(pitch - e.movementY * 0.0028, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
+        const tps = activeCamera ? tpsStateMap.get(activeCamera.uuid) : null;
+        if (tps && tps.comp.allowMouseOrbit) {
+          tps.orbitYawOffset -= e.movementX * 0.0045;
+          tps.orbitPitchOffset = THREE.MathUtils.clamp(tps.orbitPitchOffset + e.movementY * 0.0035, -0.45, 0.85);
+        } else {
+          yaw -= e.movementX * 0.0028;
+          pitch = THREE.MathUtils.clamp(pitch - e.movementY * 0.0028, -Math.PI / 2 + 0.05, Math.PI / 2 - 0.05);
+        }
       }
     });
 
@@ -650,9 +731,6 @@ export function buildPlayableHtml(
       keys[e.code] = true;
       keys['key_' + e.key.toLowerCase()] = true;
       if (e.key.toLowerCase() === 'c') switchCamera();
-      if (e.code === 'Escape' && document.pointerLockElement !== canvas) {
-        overlay.classList.toggle('hidden');
-      }
     });
     window.addEventListener('keyup', (e) => {
       keys[e.code] = false;
@@ -734,49 +812,281 @@ export function buildPlayableHtml(
       return supportedY;
     }
 
+    const carRay = new THREE.Raycaster();
+    function getAxisVec(axis, mode) {
+      if (mode === 'fwd') {
+        if (axis === '-z') return new THREE.Vector3(0, 0, -1);
+        if (axis === '+x') return new THREE.Vector3(1, 0, 0);
+        if (axis === '-x') return new THREE.Vector3(-1, 0, 0);
+        return new THREE.Vector3(0, 0, 1);
+      }
+      if (mode === 'right') {
+        if (axis === '-z') return new THREE.Vector3(1, 0, 0);
+        if (axis === '+x') return new THREE.Vector3(0, 0, 1);
+        if (axis === '-x') return new THREE.Vector3(0, 0, -1);
+        return new THREE.Vector3(-1, 0, 0);
+      }
+      // roll spin axis = up x forward
+      if (axis === '-z') return new THREE.Vector3(-1, 0, 0);
+      if (axis === '+x') return new THREE.Vector3(0, 0, -1);
+      if (axis === '-x') return new THREE.Vector3(0, 0, 1);
+      return new THREE.Vector3(1, 0, 0);
+    }
+
+    function stepExportedCars(dt) {
+      if (carControllers.length === 0) return false;
+      const groundMeshes = [...terrains];
+      for (const ce of colliderObjects) {
+        if (carExcludedSet.has(ce.obj)) continue;
+        if (ce.components.some((c) => c.enabled && !c.isTrigger)) {
+          ce.obj.traverse((m) => { if (m.isMesh && !carExcludedSet.has(m)) groundMeshes.push(m); });
+        }
+      }
+      const throttle = ((keys['key_w'] || keys['key_z'] || keys['ArrowUp']) ? 1 : 0) - ((keys['key_s'] || keys['ArrowDown']) ? 1 : 0);
+      const steerInput = ((keys['key_a'] || keys['key_q'] || keys['ArrowLeft']) ? 1 : 0) - ((keys['key_d'] || keys['ArrowRight']) ? 1 : 0);
+      const handbrake = Boolean(keys['Space']);
+
+      for (const car of carControllers) {
+        const comp = car.comp;
+        const ws = comp.wheelSettings;
+        const suspDist = Math.max(0.05, ws.suspensionDistance);
+        const radius = Math.max(0.12, ws.radius);
+        const restRatio = THREE.MathUtils.clamp(ws.targetPosition, 0.05, 0.95);
+        const restTravel = restRatio * suspDist;
+        let wheelbase = 2.6;
+        const fronts = car.wheels.filter((w) => w.isFront);
+        const rears = car.wheels.filter((w) => !w.isFront);
+        if (fronts.length > 0 && rears.length > 0) {
+          const fa = fronts.reduce((a, w) => a.add(w.restLocalPos), new THREE.Vector3()).divideScalar(fronts.length);
+          const ra = rears.reduce((a, w) => a.add(w.restLocalPos), new THREE.Vector3()).divideScalar(rears.length);
+          const sp = fa.distanceTo(ra);
+          if (sp > 0.4) wheelbase = sp;
+        }
+        car.carObj.updateMatrixWorld(true);
+        let grounded = 0, gFront = 0, gRear = 0, dySum = 0, dyCnt = 0;
+        if (car.wheels.length > 0) {
+          for (const w of car.wheels) {
+            const mount = w.restLocalPos.clone().setY(w.restLocalPos.y + restTravel).applyMatrix4(car.carObj.matrixWorld);
+            carRay.set(mount, new THREE.Vector3(0, -1, 0));
+            carRay.near = 0;
+            carRay.far = suspDist + radius + 0.12;
+            const hits = groundMeshes.length > 0 ? carRay.intersectObjects(groundMeshes, false) : [];
+            const hd = hits.length > 0 ? hits[0].distance : null;
+            let offY = -(suspDist - restTravel);
+            if (hd !== null && hd <= suspDist + radius) {
+              const compLen = THREE.MathUtils.clamp(suspDist - (hd - radius), 0, suspDist);
+              offY = compLen - restTravel;
+              grounded++;
+              if (w.isFront) gFront++; else gRear++;
+              const wy = mount.y - restTravel + w.currentOffsetY;
+              dySum += (hits[0].point.y + radius) - wy;
+              dyCnt++;
+            }
+            w.currentOffsetY = THREE.MathUtils.lerp(w.currentOffsetY, offY, 1 - Math.exp(-20 * dt));
+          }
+        } else {
+          const box = new THREE.Box3().setFromObject(car.carObj);
+          const halfH = Math.max(0.25, box.getSize(new THREE.Vector3()).y * 0.5);
+          carRay.set(new THREE.Vector3(car.carObj.position.x, car.carObj.position.y + halfH, car.carObj.position.z), new THREE.Vector3(0, -1, 0));
+          carRay.near = 0;
+          carRay.far = halfH + suspDist + 0.5;
+          const hits = groundMeshes.length > 0 ? carRay.intersectObjects(groundMeshes, false) : [];
+          if (hits.length > 0) { grounded = 4; dySum = hits[0].point.y + halfH - car.carObj.position.y; dyCnt = 1; }
+        }
+
+        const mass = Math.max(250, comp.mass);
+        const maxMs = Math.max(1, comp.maxSpeedKmh / 3.6);
+        const fwdFric = THREE.MathUtils.clamp(ws.forwardFriction, 0.1, 3.0);
+        const sideFric = THREE.MathUtils.clamp(ws.sidewaysFriction, 0.1, 3.0);
+        const speedRatio = Math.min(1, Math.abs(car.forwardSpeed) / maxMs);
+        const targetSteer = steerInput * comp.maxSteerAngle * (1 - 0.35 * speedRatio);
+        car.steerDeg = THREE.MathUtils.lerp(car.steerDeg, targetSteer, 1 - Math.exp(-11 * dt));
+        const traction = grounded > 0 ? Math.max(0.35, grounded / 4) : 0;
+        const driveFactor = car.wheels.length === 0 ? 1 : comp.driveType === 'fwd' ? gFront / Math.max(1, fronts.length || 2) : comp.driveType === 'rwd' ? gRear / Math.max(1, rears.length || 2) : 1;
+
+        if (grounded > 0) {
+          const driveAccel = (comp.motorTorque / (radius * mass)) * 2.2 * fwdFric * traction * driveFactor;
+          const brakeDecel = (comp.brakeTorque / (radius * mass)) * 2.4 * fwdFric * traction;
+          if (handbrake) {
+            const drop = brakeDecel * 1.15 * dt;
+            car.forwardSpeed = Math.abs(car.forwardSpeed) <= drop ? 0 : car.forwardSpeed - Math.sign(car.forwardSpeed) * drop;
+          } else if (throttle > 0.05) {
+            car.forwardSpeed = car.forwardSpeed < -0.5 ? Math.min(0, car.forwardSpeed + brakeDecel * dt) : car.forwardSpeed + throttle * driveAccel * dt;
+          } else if (throttle < -0.05) {
+            car.forwardSpeed = car.forwardSpeed > 0.5 ? Math.max(0, car.forwardSpeed - brakeDecel * dt) : car.forwardSpeed + throttle * driveAccel * 0.72 * dt;
+          } else {
+            car.forwardSpeed *= Math.exp(-(1.2 + 0.45 * fwdFric) * dt);
+            if (Math.abs(car.forwardSpeed) < 0.03) car.forwardSpeed = 0;
+          }
+          car.forwardSpeed = THREE.MathUtils.clamp(car.forwardSpeed, -maxMs * 0.5, maxMs);
+          car.lateralSpeed *= Math.exp(-(handbrake ? 1.8 : 7.5) * sideFric * traction * dt);
+          if (dyCnt > 0) {
+            car.carObj.position.y += (dySum / dyCnt) * (1 - Math.exp(-16 * dt));
+            car.verticalSpeed = 0;
+          }
+        } else {
+          car.forwardSpeed *= Math.exp(-0.2 * dt);
+          car.verticalSpeed -= 9.81 * dt;
+          car.carObj.position.y += car.verticalSpeed * dt;
+        }
+
+        if (grounded > 0 && Math.abs(car.forwardSpeed) > 0.05) {
+          car.yawRad += (car.forwardSpeed / Math.max(1.2, wheelbase)) * Math.tan(THREE.MathUtils.degToRad(car.steerDeg)) * dt;
+        }
+        const fwdStep = car.forwardSpeed * dt;
+        car.wheelSpinRad += fwdStep / radius;
+
+        const qYaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), car.yawRad);
+        car.carObj.quaternion.copy(qYaw);
+        const fwdDir = getAxisVec(comp.forwardAxis, 'fwd').applyQuaternion(qYaw);
+        fwdDir.y = 0; if (fwdDir.lengthSq() > 1e-6) fwdDir.normalize();
+        car.carObj.position.addScaledVector(fwdDir, fwdStep);
+        car.carObj.updateMatrixWorld(true);
+
+        const axle = getAxisVec(comp.forwardAxis, 'spin');
+        const steerRad = THREE.MathUtils.degToRad(car.steerDeg);
+        for (const w of car.wheels) {
+          const qSpin = new THREE.Quaternion().setFromAxisAngle(axle, car.wheelSpinRad);
+          const qSteer = w.isFront ? new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), steerRad) : new THREE.Quaternion();
+          const lq = qSteer.multiply(qSpin).multiply(w.restLocalQuat);
+          const lp = w.restLocalPos.clone(); lp.y += w.currentOffsetY;
+          if (w.obj.parent === car.carObj) {
+            w.obj.position.copy(lp);
+            w.obj.quaternion.copy(lq);
+          } else if (w.obj.parent) {
+            const wp = lp.applyMatrix4(car.carObj.matrixWorld);
+            const wq = car.carObj.getWorldQuaternion(new THREE.Quaternion()).multiply(lq);
+            w.obj.parent.updateMatrixWorld(true);
+            w.obj.position.copy(w.obj.parent.worldToLocal(wp));
+            w.obj.quaternion.copy(w.obj.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(wq));
+          }
+          w.obj.updateMatrixWorld(true);
+        }
+      }
+      return true;
+    }
+
+    function lerpAngle(from, to, alpha) {
+      let d = (to - from + Math.PI) % (Math.PI * 2);
+      if (d < 0) d += Math.PI * 2;
+      return from + (d - Math.PI) * alpha;
+    }
+
+    function stepExportedTps(dt) {
+      const tps = activeCamera ? tpsStateMap.get(activeCamera.uuid) : null;
+      if (!tps) return false;
+      const c = tps.comp;
+      tps.targetObj.updateMatrixWorld(true);
+      const tPos = tps.targetObj.getWorldPosition(new THREE.Vector3());
+      const matchedCar = carControllers.find((cc) => cc.carObj === tps.targetObj);
+      const fAxis = matchedCar ? matchedCar.comp.forwardAxis : '+z';
+      const tFwd = getAxisVec(fAxis, 'fwd').applyQuaternion(tps.targetObj.getWorldQuaternion(new THREE.Quaternion()));
+      const tYaw = Math.atan2(tFwd.x, tFwd.z);
+      const spdKmh = matchedCar ? Math.abs(matchedCar.forwardSpeed) * 3.6 : 0;
+
+      const posAlpha = tps.camPos ? 1 - Math.exp(-Math.max(0.5, c.positionDamping) * dt) : 1;
+      const rotAlpha = tps.followedYaw !== null ? 1 - Math.exp(-Math.max(0.5, c.rotationDamping) * dt) : 1;
+      const desiredYaw = c.followTargetRotation ? tYaw : 0;
+      tps.followedYaw = tps.followedYaw !== null && c.followTargetRotation ? lerpAngle(tps.followedYaw, desiredYaw, rotAlpha) : (tps.followedYaw ?? desiredYaw);
+      if (!isDraggingLook && c.autoRecenter && c.followTargetRotation) {
+        tps.orbitYawOffset *= Math.exp(-(spdKmh > 3 ? 2.4 : 0.75) * dt);
+      }
+      const effYaw = tps.followedYaw + (c.allowMouseOrbit ? tps.orbitYawOffset : 0);
+      const pRad = THREE.MathUtils.clamp(THREE.MathUtils.degToRad(c.pitchAngle) + (c.allowMouseOrbit ? tps.orbitPitchOffset : 0), -0.6, 1.2);
+      const sinY = Math.sin(effYaw), cosY = Math.cos(effYaw);
+      const hDist = Math.max(1.2, c.distance) * Math.cos(pRad);
+      const vOff = c.height + Math.max(1.2, c.distance) * Math.sin(pRad) * 0.45;
+      const desPos = new THREE.Vector3(tPos.x - sinY * hDist - cosY * c.sideOffset, tPos.y + vOff, tPos.z - cosY * hDist + sinY * c.sideOffset);
+      const desLook = new THREE.Vector3(tPos.x - cosY * c.sideOffset * 0.35, tPos.y + c.lookAtHeight, tPos.z + sinY * c.sideOffset * 0.35);
+
+      tps.camPos = tps.camPos ? tps.camPos.lerp(desPos, posAlpha) : desPos.clone();
+      tps.lookAt = tps.lookAt ? tps.lookAt.lerp(desLook, tps.lookAt ? 1 - Math.exp(-Math.max(1.5, c.positionDamping * 1.4) * dt) : 1) : desLook.clone();
+
+      const finalPos = tps.camPos.clone();
+      if (c.collisionAvoidance) {
+        const dir = finalPos.clone().sub(tps.lookAt);
+        const len = dir.length();
+        if (len > 0.1) {
+          dir.divideScalar(len);
+          const blockers = [...terrains];
+          for (const ce of colliderObjects) {
+            if (ce.obj === activeCamera || ce.obj === tps.targetObj) continue;
+            if (ce.components.some((col) => col.enabled && !col.isTrigger)) {
+              ce.obj.traverse((m) => { if (m.isMesh && !carExcludedSet.has(m)) blockers.push(m); });
+            }
+          }
+          if (blockers.length > 0) {
+            carRay.set(tps.lookAt, dir);
+            carRay.near = 0.25; carRay.far = len;
+            const hits = carRay.intersectObjects(blockers, false);
+            if (hits.length > 0) finalPos.copy(tps.lookAt).addScaledVector(dir, Math.max(0.6, hits[0].distance - 0.35));
+          }
+        }
+      }
+
+      if (activeCamera.parent && !activeCamera.parent.isScene) {
+        activeCamera.parent.updateMatrixWorld(true);
+        activeCamera.position.copy(activeCamera.parent.worldToLocal(finalPos));
+      } else {
+        activeCamera.position.copy(finalPos);
+      }
+      activeCamera.lookAt(tps.lookAt);
+      if (activeCamera.isPerspectiveCamera) {
+        const targetFov = THREE.MathUtils.clamp(tps.baseFov + Math.min(1, spdKmh / 100) * Math.max(0, c.dynamicFovBoost), 20, 130);
+        const nf = THREE.MathUtils.lerp(activeCamera.fov, targetFov, 1 - Math.exp(-6 * dt));
+        if (Math.abs(activeCamera.fov - nf) > 0.02) { activeCamera.fov = nf; activeCamera.updateProjectionMatrix(); }
+      }
+      return true;
+    }
+
     function animate(now = performance.now()) {
       requestAnimationFrame(animate);
       if (now - lastFrameTime < targetFrameInterval) return;
       lastFrameTime = now;
       const dt = Math.min(clock.getDelta(), 0.05);
 
-      if (overlay.classList.contains('hidden')) {
+      const hasCar = stepExportedCars(dt);
+      const tpsActive = stepExportedTps(dt);
+
+      if (!tpsActive) {
         const euler = new THREE.Euler(pitch, yaw, 0, 'YXZ');
         activeCamera.quaternion.setFromEuler(euler);
 
-        const speed = (activeCfg.moveSpeed || 9) * dt;
-        const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCamera.quaternion);
-        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(activeCamera.quaternion);
+        if (!hasCar) {
+          const speed = (activeCfg.moveSpeed || 9) * dt;
+          const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCamera.quaternion);
+          const right = new THREE.Vector3(1, 0, 0).applyQuaternion(activeCamera.quaternion);
 
-        if (activeCfg.controlMode === 'fps_terrain') {
-          forward.y = 0; forward.normalize();
-          right.y = 0; right.normalize();
-        }
-
-        if (keys['key_z'] || keys['key_w'] || keys['ArrowUp']) activeCamera.position.addScaledVector(forward, speed);
-        if (keys['key_s'] || keys['ArrowDown']) activeCamera.position.addScaledVector(forward, -speed);
-        if (keys['key_d'] || keys['ArrowRight']) activeCamera.position.addScaledVector(right, speed);
-        if (keys['key_q'] || keys['key_a'] || keys['ArrowLeft']) activeCamera.position.addScaledVector(right, -speed);
-
-        if (activeCfg.controlMode === 'free') {
-          if (keys['Space']) activeCamera.position.y += speed;
-          if (keys['ShiftLeft'] || keys['ShiftRight']) activeCamera.position.y -= speed;
-        }
-
-        const colliderFloorY = resolveCollisions(activeCamera.position);
-
-        if (activeCfg.controlMode === 'fps_terrain') {
-          let floorY = colliderFloorY;
-          if (terrains.length > 0) {
-            downRay.set(new THREE.Vector3(activeCamera.position.x, activeCamera.position.y + 50, activeCamera.position.z), new THREE.Vector3(0, -1, 0));
-            const hits = downRay.intersectObjects(terrains, false);
-            if (hits.length > 0) {
-              const terrainY = hits[0].point.y + 1.8;
-              floorY = floorY === null ? terrainY : Math.max(floorY, terrainY);
-            }
+          if (activeCfg.controlMode === 'fps_terrain') {
+            forward.y = 0; forward.normalize();
+            right.y = 0; right.normalize();
           }
-          if (floorY !== null) {
-            activeCamera.position.y = THREE.MathUtils.lerp(activeCamera.position.y, floorY, 0.2);
+
+          if (keys['key_z'] || keys['key_w'] || keys['ArrowUp']) activeCamera.position.addScaledVector(forward, speed);
+          if (keys['key_s'] || keys['ArrowDown']) activeCamera.position.addScaledVector(forward, -speed);
+          if (keys['key_d'] || keys['ArrowRight']) activeCamera.position.addScaledVector(right, speed);
+          if (keys['key_q'] || keys['key_a'] || keys['ArrowLeft']) activeCamera.position.addScaledVector(right, -speed);
+
+          if (activeCfg.controlMode === 'free') {
+            if (keys['Space']) activeCamera.position.y += speed;
+            if (keys['ShiftLeft'] || keys['ShiftRight']) activeCamera.position.y -= speed;
+          }
+
+          const colliderFloorY = resolveCollisions(activeCamera.position);
+
+          if (activeCfg.controlMode === 'fps_terrain') {
+            let floorY = colliderFloorY;
+            if (terrains.length > 0) {
+              downRay.set(new THREE.Vector3(activeCamera.position.x, activeCamera.position.y + 50, activeCamera.position.z), new THREE.Vector3(0, -1, 0));
+              const hits = downRay.intersectObjects(terrains, false);
+              if (hits.length > 0) {
+                const terrainY = hits[0].point.y + 1.8;
+                floorY = floorY === null ? terrainY : Math.max(floorY, terrainY);
+              }
+            }
+            if (floorY !== null) {
+              activeCamera.position.y = THREE.MathUtils.lerp(activeCamera.position.y, floorY, 0.2);
+            }
           }
         }
       }

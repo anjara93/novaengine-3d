@@ -92,6 +92,17 @@ function cloneLayerTexture(source: THREE.Texture): THREE.Texture {
   return t;
 }
 
+export function pickDefaultTerrainBaseTexture(
+  availableTextures: TextureAsset[]
+): TextureAsset | null {
+  return (
+    availableTextures.find((t) => t.name.trim().toLowerCase() === 'damier prototype') ||
+    availableTextures[2] ||
+    availableTextures[0] ||
+    null
+  );
+}
+
 export function createTerrainSplatMaterial(availableTextures: TextureAsset[]): {
   material: THREE.MeshStandardMaterial;
   splatRuntime: TerrainSplatRuntime;
@@ -121,18 +132,19 @@ export function createTerrainSplatMaterial(availableTextures: TextureAsset[]): {
   splatTexture.needsUpdate = true;
 
   const fallback = getFallbackWhiteTexture();
+  const wrapAsset = (asset: TextureAsset | null): { asset: TextureAsset | null; tex: THREE.Texture } => ({
+    asset,
+    tex: asset ? cloneLayerTexture(asset.texture) : fallback,
+  });
   const pickTex = (idx: number): { asset: TextureAsset | null; tex: THREE.Texture } => {
     const asset = availableTextures[idx] || availableTextures[0] || null;
-    return {
-      asset,
-      tex: asset ? cloneLayerTexture(asset.texture) : fallback,
-    };
+    return wrapAsset(asset);
   };
 
-  const l0 = pickTex(0);
-  const l1 = pickTex(1);
-  const l2 = pickTex(3); // Pierre
-  const l3 = pickTex(4); // Bois
+  const l0 = wrapAsset(pickDefaultTerrainBaseTexture(availableTextures));
+  const l1 = pickTex(0); // Herbe
+  const l2 = pickTex(1); // Terre & Roche
+  const l3 = pickTex(3); // Pierre
 
   const layers: TerrainLayerConfig[] = [
     { textureId: l0.asset?.id || '', textureName: l0.asset?.name || 'Base', tileX: 8, tileY: 8 },

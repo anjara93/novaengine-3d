@@ -1,4 +1,4 @@
-﻿import * as THREE from 'three';
+import * as THREE from 'three';
 import type { GameObjectData, MaterialAsset, TextureAsset } from '../types/engine';
 
 export function createDefaultMaterialAsset(name = 'Nouveau matériau'): MaterialAsset {
@@ -62,6 +62,29 @@ export function createMaterialInstance(
   return material;
 }
 
+function visitOwnedMeshes(
+  root: THREE.Object3D,
+  onMesh: (mesh: THREE.Mesh) => void
+): void {
+  const stopAtChildGameObjects = root instanceof THREE.Mesh;
+  const walk = (node: THREE.Object3D) => {
+    if (
+      node !== root &&
+      stopAtChildGameObjects &&
+      typeof node.userData?.gameObjectId === 'number'
+    ) {
+      return;
+    }
+    if (node instanceof THREE.Mesh && !node.userData.editorOnly && node.geometry) {
+      onMesh(node);
+    }
+    for (const child of node.children) {
+      walk(child);
+    }
+  };
+  walk(root);
+}
+
 export function applyMaterialAssetToGameObject(
   gameObject: GameObjectData,
   asset: MaterialAsset,
@@ -70,8 +93,7 @@ export function applyMaterialAssetToGameObject(
   const material = createMaterialInstance(asset, textures);
   let assignedMeshes = 0;
 
-  gameObject.object3D.traverse((child) => {
-    if (!(child instanceof THREE.Mesh) || child.userData.editorOnly || !child.geometry) return;
+  visitOwnedMeshes(gameObject.object3D, (child) => {
     child.material = material;
     assignedMeshes++;
   });
@@ -103,8 +125,7 @@ export function updateMaterialAssetOnAssignedObjects(
     if (gameObject.meta.materialId !== asset.id) continue;
     let foundMesh = false;
 
-    gameObject.object3D.traverse((child) => {
-      if (!(child instanceof THREE.Mesh) || child.userData.editorOnly || !child.geometry) return;
+    visitOwnedMeshes(gameObject.object3D, (child) => {
       foundMesh = true;
       const mats = Array.isArray(child.material) ? child.material : [child.material];
 

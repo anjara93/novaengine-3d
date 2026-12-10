@@ -7,6 +7,7 @@ import type {
   MeshColliderComponent,
   Vec3Value,
 } from '../types/engine';
+import { getRollSpinAxisVector } from './carControllerPhysics';
 
 export function computeLocalMeshBounds(object3D: THREE.Object3D): {
   center: Vec3Value;
@@ -160,7 +161,8 @@ export function syncColliderVisualizers(
   go: GameObjectData,
   show: boolean,
   isSelected: boolean,
-  editingColliderId: string | null = null
+  editingColliderId: string | null = null,
+  allObjects?: GameObjectData[]
 ): void {
   disposeColliderVisualizers(go.object3D);
 
@@ -182,11 +184,73 @@ export function syncColliderVisualizers(
   const triggerColor = isSelected ? 0x38bdf8 : 0x0ea5e9;
 
   for (const comp of go.components) {
-    if (comp.kind === 'volume_profile' || !comp.enabled) continue;
+    if (comp.kind === 'volume_profile' || comp.kind === 'camera_tps' || !comp.enabled) continue;
     const isEditingThis = editingColliderId === comp.id;
     if (!show && !isEditingThis) continue;
 
-    const color = isEditingThis ? 0x84cc16 : comp.isTrigger ? triggerColor : wireColor;
+    if (comp.kind === 'car_controller') {
+      const wheelIds = [
+        comp.frontLeftWheelId,
+        comp.frontRightWheelId,
+        comp.rearLeftWheelId,
+        comp.rearRightWheelId,
+      ];
+      const radius = Math.max(0.05, comp.wheelSettings.radius);
+      const suspDist = Math.max(0.05, comp.wheelSettings.suspensionDistance);
+      const restRatio = THREE.MathUtils.clamp(comp.wheelSettings.targetPosition, 0.05, 0.95);
+      const topTravel = (1 - restRatio) * suspDist;
+      const bottomTravel = restRatio * suspDist;
+      const spinAxis = getRollSpinAxisVector(comp.forwardAxis, new THREE.Vector3()).normalize();
+      const upLocal = new THREE.Vector3(0, 1, 0);
+      const fwdLocal = new THREE.Vector3().crossVectors(spinAxis, upLocal).normalize();
+
+      const segments = 32;
+      const ringPositions: number[] = [];
+      for (let i = 0; i < segments; i++) {
+        const a0 = (i / segments) * Math.PI * 2;
+        const a1 = ((i + 1) / segments) * Math.PI * 2;
+        const p0x = fwdLocal.x * Math.cos(a0) * radius + upLocal.x * Math.sin(a0) * radius;
+        const p0y = fwdLocal.y * Math.cos(a0) * radius + upLocal.y * Math.sin(a0) * radius;
+        const p0z = fwdLocal.z * Math.cos(a0) * radius + upLocal.z * Math.sin(a0) * radius;
+        const p1x = fwdLocal.x * Math.cos(a1) * radius + upLocal.x * Math.sin(a1) * radius;
+        const p1y = fwdLocal.y * Math.cos(a1) * radius + upLocal.y * Math.sin(a1) * radius;
+        const p1z = fwdLocal.z * Math.cos(a1) * radius + upLocal.z * Math.sin(a1) * radius;
+        ringPositions.push(p0x, p0y, p0z, p1x, p1y, p1z);
+      }
+      // Vertical suspension spring travel ray & anchor ticks
+      ringPositions.push(
+        0, -bottomTravel, 0, 0, topTravel, 0,
+        spinAxis.x * -0.1, topTravel, spinAxis.z * -0.1,
+        spinAxis.x * 0.1, topTravel, spinAxis.z * 0.1,
+        spinAxis.x * -0.1, -bottomTravel, spinAxis.z * -0.1,
+        spinAxis.x * 0.1, -bottomTravel, spinAxis.z * 0.1
+      );
+
+      for (const wid of wheelIds) {
+        if (!wid) continue;
+        const wGo = allObjects?.find((g) => g.id === wid && g.active);
+        if (!wGo) continue;
+        wGo.object3D.updateMatrixWorld(true);
+        const relMat = rootInverse.clone().multiply(wGo.object3D.matrixWorld);
+        const wCenter = new THREE.Vector3().setFromMatrixPosition(relMat);
+
+        const wheelGeo = new THREE.BufferGeometry();
+        wheelGeo.setAttribute('position', new THREE.Float32BufferAttribute(ringPositions, 3));
+        const wheelMat = new THREE.LineBasicMaterial({
+          color: isSelected ? 0x4ade80 : 0x22c55e,
+          transparent: true,
+          opacity: isSelected ? 0.95 : 0.65,
+        });
+        const wheelWire = new THREE.LineSegments(wheelGeo, wheelMat);
+        wheelWire.position.copy(wCenter);
+        wheelWire.userData.editorOnly = true;
+        group.add(wheelWire);
+      }
+      continue;
+    }
+
+    const isTrigger = comp.kind === 'box_collider' || comp.kind === 'mesh_collider' ? comp.isTrigger : false;
+    const color = isEditingThis ? 0x84cc16 : isTrigger ? triggerColor : wireColor;
 
     if (comp.kind === 'box_collider') {
       const sx = Math.max(0.01, comp.size.x);
@@ -336,5 +400,16 @@ export function collectCollisionMeshes(object3D: THREE.Object3D): THREE.Mesh[] {
 }
 
 export function getComponentDisplayName(comp: EngineComponent): string {
-  return comp.kind === 'box_collider' ? 'Box Collider' : 'Mesh Collider';
+  switch (comp.kind) {
+    case 'box_collider':
+      return 'Box Collider';
+    case 'mesh_collider':
+      return 'Mesh Collider';
+    case 'volume_profile':
+      return 'Volume Profile';
+    case 'car_controller':
+      return 'Car Controller';
+    case 'camera_tps':
+      return 'Camera TPS';
+  }
 }

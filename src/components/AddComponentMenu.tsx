@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Box,
+  Car,
   ChevronLeft,
   ChevronRight,
   Layers,
   Plus,
   Search,
   SlidersHorizontal,
+  Video,
 } from 'lucide-react';
 
 export type AddableColliderKind = 'box_collider' | 'mesh_collider';
-export type AddableComponentKind = AddableColliderKind | 'volume_profile';
-type ComponentCategory = 'Physics' | 'Rendering';
+export type AddableComponentKind =
+  | AddableColliderKind
+  | 'volume_profile'
+  | 'car_controller'
+  | 'camera_tps';
+type ComponentCategory = 'Physics' | 'Camera' | 'Rendering';
 
 interface ComponentCatalogItem {
   kind: AddableComponentKind;
@@ -32,6 +38,18 @@ const COMPONENT_CATALOG: ComponentCatalogItem[] = [
     name: 'Mesh Collider',
     category: 'Physics',
     description: 'Collision basée sur la géométrie exacte ou une enveloppe convexe.',
+  },
+  {
+    kind: 'car_controller',
+    name: 'Car Controller',
+    category: 'Physics',
+    description: 'Véhicule avec 4 pneus glissables, Wheel Colliders intégrés et suspension.',
+  },
+  {
+    kind: 'camera_tps',
+    name: 'Camera TPS',
+    category: 'Camera',
+    description: 'Caméra fluide à la 3ème personne suivant une cible (voiture, perso...).',
   },
   {
     kind: 'volume_profile',
@@ -100,6 +118,10 @@ export function AddComponentMenu({ onAddComponent, hasMesh }: AddComponentMenuPr
         <Box className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
       ) : item.kind === 'mesh_collider' ? (
         <Layers className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+      ) : item.kind === 'car_controller' ? (
+        <Car className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+      ) : item.kind === 'camera_tps' ? (
+        <Video className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
       ) : (
         <SlidersHorizontal className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
       )}
@@ -183,6 +205,17 @@ export function AddComponentMenu({ onAddComponent, hasMesh }: AddComponentMenuPr
                   <div className="flex items-center gap-2">
                     <Box className="w-4 h-4 text-emerald-400" />
                     <span className="text-xs font-medium text-zinc-100">Physics</span>
+                  </div>
+                  <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveCategory('Camera')}
+                  className="w-full text-left px-3 py-2 hover:bg-[#2c5d87]/60 flex items-center justify-between transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2">
+                    <Video className="w-4 h-4 text-cyan-400" />
+                    <span className="text-xs font-medium text-zinc-100">Camera</span>
                   </div>
                   <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
                 </button>

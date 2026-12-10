@@ -155,13 +155,15 @@ function base64ToUint8(base64: string): Uint8Array {
 function cloneWithoutEditorHelpersForSave(
   obj: THREE.Object3D,
   objToGoId: Map<THREE.Object3D, number>,
-  texturesByName: Map<string, string>
+  texturesByName: Map<string, string>,
+  stopAtChildGameObjects = false
 ): { clone: THREE.Object3D | null; materialBindings: SerializedNodeMaterialEntry[] } {
   const bindings: SerializedNodeMaterialEntry[] = [];
   let meshCounter = 0;
 
   const walk = (src: THREE.Object3D): THREE.Object3D | null => {
     if (src.userData?.editorOnly) return null;
+    if (stopAtChildGameObjects && src !== obj && objToGoId.has(src)) return null;
     const cloned = src.clone(false);
     const goId = objToGoId.get(src) ?? null;
     if (goId !== null) {
@@ -332,7 +334,8 @@ export async function buildProjectArchiveBlob(params: {
       const { clone, materialBindings } = cloneWithoutEditorHelpersForSave(
         go.object3D,
         objToGoId,
-        texturesByName
+        texturesByName,
+        true
       );
       base.materialBindings = materialBindings;
       if (!go.meta.primitiveKind && clone) {

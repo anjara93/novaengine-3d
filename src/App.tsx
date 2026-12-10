@@ -22,6 +22,7 @@ import {
   Mountain,
   Move,
   Package,
+  PenTool,
   Play,
   RotateCw,
   Save,
@@ -33,7 +34,8 @@ import {
   Zap,
 } from 'lucide-react';
 import { InspectorPanel } from './components/InspectorPanel';
-import { MaterialLibraryPanel } from './components/MaterialLibraryPanel';
+import { EditModeToolbar } from './components/EditModeToolbar';
+import { EditOperatorPanel } from './components/EditOperatorPanel';
 import { ExportModal } from './components/ExportModal';
 import { AssetsBrowser, ASSET_DRAG_MIME } from './components/AssetsBrowser';
 import { HierarchyCreateMenu } from './components/HierarchyCreateMenu';
@@ -94,11 +96,123 @@ import {
   VolumeProfileRuntime,
 } from './engine/volumeProfile';
 import { SelectionOutlineManager } from './engine/selectionOutline';
+import { resolveUnityClickSelectionId } from './engine/scenePicking';
+import {
+  autoDetectCarWheels,
+  CarControllerRuntime,
+  createDefaultCarControllerComponent,
+  HIERARCHY_DRAG_MIME,
+  type HierarchyDragPayload,
+} from './engine/carControllerPhysics';
+import {
+  CameraTpsRuntime,
+  createDefaultCameraTpsComponent,
+} from './engine/cameraTps';
 import {
   applyMaterialAssetToGameObject,
   createDefaultMaterialAsset,
   updateMaterialAssetOnAssignedObjects,
 } from './engine/materialSystem';
+import { normalizeImportedModelRoot } from './engine/modelImport';
+import {
+  EditModeVisuals,
+  pickEditElement,
+  pickLoopCutEdge,
+  pickKnifeSnapPoint,
+  selectElementsInScreenBox,
+} from './engine/editModeVisuals';
+import {
+  buildBufferGeometryFromPolyMesh,
+  buildEdgeMap,
+  edgeKey,
+  isPolyFaceHidden,
+  polyMeshFromBufferGeometry,
+  recalculateBoxUVs,
+} from './engine/polyMesh';
+import {
+  applyKnifeCut,
+  applyLoopCut,
+  bevelEdges,
+  bridgeSelection,
+  cloneMeshForEditSnapshot,
+  computeLoopCutPreviewLines,
+  deleteOrDissolveSelection,
+  duplicateSelection,
+  extrudeEdges,
+  extrudeFacesIndividual,
+  extrudeFacesRegion,
+  extrudeVertices,
+  fillSelection,
+  findEdgeLoop,
+  findFaceLoop,
+  findLoopCutRing,
+  type LoopCutSegment,
+  flipFaceNormals,
+  getSelectedVertexIds,
+  growOrShrinkSelection,
+  insetFaces,
+  mergeVertices,
+  mirrorSelectedVertices,
+  pokeFaces,
+  recalculateNormalsOutward,
+  selectLinked,
+  separateSelectedFaces,
+  smoothSelectedVertices,
+  subdivideSelection,
+  syncSelectionSetsAfterModeChange,
+  triangulateFaces,
+} from './engine/polyMeshOps';
+import {
+  buildUvPreviewPolygons,
+  cubeUvProjection,
+  cylinderUvProjection,
+  markSeamEdges,
+  projectFromViewUv,
+  resetUvFaces,
+  resolveUvTargetFaces,
+  smartUvProject,
+  sphereUvProjection,
+  uvUnwrapIslands,
+} from './engine/uvUnwrap';
+import type {
+  EditAxisLock,
+  EditDeleteMode,
+  EditMeshStats,
+  EditMergeMode,
+  EditModalHudState,
+  EditModalToolKind,
+  EditOperatorKind,
+  EditOperatorPanelData,
+  EditOperatorParams,
+  EditPopupMenuKind,
+  EditSelectionMode,
+  KnifeCutPoint,
+  PolyMeshData,
+  UvPreviewPolygon,
+  UvUnwrapMethod,
+} from './types/editMode';
+
+interface LastEditOperatorRecord {
+  id: string;
+  kind: EditOperatorKind;
+  label: string;
+  preMesh: PolyMeshData;
+  preSelVerts: Set<number>;
+  preSelEdges: Set<string>;
+  preSelFaces: Set<number>;
+  preSelectionMode: EditSelectionMode;
+  preActiveVertId: number | null;
+  params: EditOperatorParams;
+  moveVerts?: Set<number>;
+  localPivot?: THREE.Vector3;
+  rotateViewLocalAxis?: THREE.Vector3;
+  extrudeNormalLocal?: THREE.Vector3;
+  targetFaces?: Set<number>;
+  bevelEdgeKeys?: Set<string>;
+  loopCutStartEdgeKey?: string;
+  meshMatrixWorld?: THREE.Matrix4;
+  camProjViewMatrix?: THREE.Matrix4;
+}
 import type {
   AssetFolder,
   CameraControlMode,
@@ -142,6 +256,69 @@ const _animCurOffset = new THREE.Vector3();
 const _animEndOffset = new THREE.Vector3();
 const _animCurDir = new THREE.Vector3();
 const _animEndDir = new THREE.Vector3();
+
+function expandWorldBoxForObject(root: THREE.Object3D, targetBox: THREE.Box3): boolean {
+  root.updateMatrixWorld(true);
+  let hasMesh = false;
+  const stack: THREE.Object3D[] = [root];
+  const v = new THREE.Vector3();
+  const tempBox = new THREE.Box3();
+
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.userData?.editorOnly) continue;
+
+    if (node instanceof THREE.Mesh && node.geometry) {
+      const geom = node.geometry as THREE.BufferGeometry;
+      const posAttr = geom.attributes?.position;
+      if (posAttr && posAttr.count > 0) {
+        hasMesh = true;
+        if (posAttr.count <= 8000) {
+          for (let i = 0; i < posAttr.count; i++) {
+            v.fromBufferAttribute(posAttr, i).applyMatrix4(node.matrixWorld);
+            targetBox.expandByPoint(v);
+          }
+        } else {
+          if (!geom.boundingBox) geom.computeBoundingBox();
+          if (geom.boundingBox) {
+            tempBox.copy(geom.boundingBox).applyMatrix4(node.matrixWorld);
+            targetBox.union(tempBox);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < node.children.length; i++) {
+      stack.push(node.children[i]);
+    }
+  }
+
+  return hasMesh;
+}
+
+function computeSelectionWorldCenter(targets: GameObjectData[], outCenter: THREE.Vector3): void {
+  const combinedBox = new THREE.Box3();
+  const objBox = new THREE.Box3();
+  const tmpPos = new THREE.Vector3();
+
+  for (const g of targets) {
+    objBox.makeEmpty();
+    const hasMesh = expandWorldBoxForObject(g.object3D, objBox);
+    if (hasMesh && !objBox.isEmpty()) {
+      combinedBox.union(objBox);
+    } else {
+      g.object3D.updateMatrixWorld(true);
+      g.object3D.getWorldPosition(tmpPos);
+      combinedBox.expandByPoint(tmpPos);
+    }
+  }
+
+  if (!combinedBox.isEmpty()) {
+    combinedBox.getCenter(outCenter);
+  } else {
+    outCenter.set(0, 0, 0);
+  }
+}
 
 function buildUnitBrushOutlinePoints(shape: TerrainBrushShape): THREE.Vector3[] {
   if (shape === 'square') {
@@ -252,6 +429,9 @@ export default function App() {
   const [models, setModels] = useState<ModelAsset[]>([]);
   const [materialAssets, setMaterialAssets] = useState<MaterialAsset[]>([]);
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null);
+  const [draggingAssetKind, setDraggingAssetKind] = useState<DraggedAssetPayload['kind'] | null>(
+    null
+  );
   const [bottomTab, setBottomTab] = useState<'assets' | 'console'>('assets');
   const [consoleLogs, setConsoleLogs] = useState<ConsoleLogEntry[]>([]);
   const [transformRevision, setTransformRevision] = useState(0);
@@ -279,6 +459,32 @@ export default function App() {
     mouseX: number;
     mouseY: number;
   } | null>(null);
+  const [editModeActive, setEditModeActive] = useState(false);
+  const [editTargetGoId, setEditTargetGoId] = useState<number | null>(null);
+  const [editSelectionMode, setEditSelectionMode] = useState<EditSelectionMode>('face');
+  const [editXray, setEditXray] = useState(false);
+  const [editStats, setEditStats] = useState<EditMeshStats>({
+    vertices: 0,
+    edges: 0,
+    faces: 0,
+    selectedVertices: 0,
+    selectedEdges: 0,
+    selectedFaces: 0,
+  });
+  const [editSelectionCenter, setEditSelectionCenter] = useState<{
+    x: number;
+    y: number;
+    z: number;
+  } | null>(null);
+  const [editModalTool, setEditModalTool] = useState<EditModalToolKind>('none');
+  const [editModalHud, setEditModalHud] = useState<EditModalHudState | null>(null);
+  const [editPopupMenu, setEditPopupMenu] = useState<EditPopupMenuKind>(null);
+  const [editLastOperator, setEditLastOperator] = useState<EditOperatorPanelData | null>(null);
+  const [sceneExpanded, setSceneExpanded] = useState(false);
+  const [objectApplyMenuOpen, setObjectApplyMenuOpen] = useState(false);
+  const [objectApplyMenuPos, setObjectApplyMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const objectApplyMenuOpenRef = useRef(false);
+  objectApplyMenuOpenRef.current = objectApplyMenuOpen;
 
   const hierarchyAnchorIdRef = useRef<number | null>(null);
   const sceneGizmoRef = useRef<SceneViewGizmoHandle | null>(null);
@@ -297,6 +503,20 @@ export default function App() {
     orbitControls: OrbitControls<THREE.PerspectiveCamera | THREE.OrthographicCamera> | null;
     transformControls: TransformControls | null;
     gizmoHelper: THREE.Object3D | null;
+    multiSelectPivot: THREE.Group | null;
+    multiSelectDrag: {
+      pivotStartPos: THREE.Vector3;
+      pivotStartQuat: THREE.Quaternion;
+      pivotStartQuatInv: THREE.Quaternion;
+      items: Array<{
+        go: GameObjectData;
+        startWorldPos: THREE.Vector3;
+        startWorldQuat: THREE.Quaternion;
+        startLocalScale: THREE.Vector3;
+        parentInvMatrixWorld: THREE.Matrix4;
+        parentInvWorldQuat: THREE.Quaternion;
+      }>;
+    } | null;
     editorOnlyGroup: THREE.Group | null;
     outlineManager: SelectionOutlineManager | null;
     dropPreviewMesh: THREE.Mesh | null;
@@ -374,6 +594,8 @@ export default function App() {
       snapshot: TransformSnapshot[];
       activeTriggers: Set<string>;
     };
+    carRuntime: CarControllerRuntime;
+    cameraTpsRuntime: CameraTpsRuntime;
     assetFolders: AssetFolder[];
     currentFolderId: string | null;
     draggingAsset: DraggedAssetPayload | null;
@@ -405,6 +627,69 @@ export default function App() {
       lastClientX: number;
       lastClientY: number;
     } | null;
+    editMode: {
+      active: boolean;
+      goId: number | null;
+      targetMesh: THREE.Mesh | null;
+      polyMesh: PolyMeshData | null;
+      selectionMode: EditSelectionMode;
+      xray: boolean;
+      selVerts: Set<number>;
+      selEdges: Set<string>;
+      selFaces: Set<number>;
+      activeVertId: number | null;
+      visuals: EditModeVisuals | null;
+      gizmoDrag: {
+        startPositions: Map<number, THREE.Vector3>;
+        startPivotMatrixWorld: THREE.Matrix4;
+        undoSnap: UndoSnapshot;
+      } | null;
+      modal: {
+        tool: EditModalToolKind;
+        axis: EditAxisLock;
+        startMesh: PolyMeshData;
+        startVerts: Set<number>;
+        startEdges: Set<string>;
+        startFaces: Set<number>;
+        startClientX: number;
+        startClientY: number;
+        lastClientX: number;
+        lastClientY: number;
+        worldPivot: THREE.Vector3;
+        localPivot: THREE.Vector3;
+        screenCenter: { x: number; y: number };
+        startDist: number;
+        moveVerts: Set<number>;
+        startVertPositions: Map<number, THREE.Vector3>;
+        extrudeNormalLocal: THREE.Vector3;
+        extrudeIndividualGroups?: Array<{ vertIds: number[]; normal: THREE.Vector3 }>;
+        loopCutCuts: number;
+        loopCutSlideT: number;
+        loopCutHover: { edgeKey: string; faceId: number; slideT: number } | null;
+        loopCutPhase?: 'hover' | 'slide';
+        loopCutRing?: LoopCutSegment[];
+        loopCutStartEdgeKey?: string;
+        loopCutSlideSpan?: { aLocal: THREE.Vector3; bLocal: THREE.Vector3 };
+        loopCutSlideAnchorX?: number;
+        loopCutSlideAnchorY?: number;
+        bevelEdgeKeys: Set<string>;
+        bevelSegments: number;
+        bevelWidth: number;
+        knifePoints: KnifeCutPoint[];
+        boxDragging: boolean;
+        boxStartX: number;
+        boxStartY: number;
+        undoSnap: UndoSnapshot;
+        lastDeltaLocal: THREE.Vector3;
+        lastAngleDeg: number;
+        lastRotateAxis: 'x' | 'y' | 'z' | 'view';
+        lastRotateLocalAxis: THREE.Vector3;
+        lastScaleVec: THREE.Vector3;
+        lastExtrudeDist: number;
+        lastInsetThickness: number;
+      } | null;
+      lastOperator: LastEditOperatorRecord | null;
+    };
   }>({
     renderer: null,
     scene: null,
@@ -418,6 +703,8 @@ export default function App() {
     orbitControls: null,
     transformControls: null,
     gizmoHelper: null,
+    multiSelectPivot: null,
+    multiSelectDrag: null,
     editorOnlyGroup: null,
     outlineManager: null,
     dropPreviewMesh: null,
@@ -463,6 +750,8 @@ export default function App() {
       snapshot: [],
       activeTriggers: new Set(),
     },
+    carRuntime: new CarControllerRuntime(),
+    cameraTpsRuntime: new CameraTpsRuntime(),
     assetFolders: [],
     currentFolderId: null,
     draggingAsset: null,
@@ -480,6 +769,22 @@ export default function App() {
     lastPointerPos: null,
     suppressNextContextMenu: false,
     blenderScale: null,
+    editMode: {
+      active: false,
+      goId: null,
+      targetMesh: null,
+      polyMesh: null,
+      selectionMode: 'face',
+      xray: false,
+      selVerts: new Set(),
+      selEdges: new Set(),
+      selFaces: new Set(),
+      activeVertId: null,
+      visuals: null,
+      gizmoDrag: null,
+      modal: null,
+      lastOperator: null,
+    },
   });
 
   const logIdRef = useRef(1);
@@ -519,6 +824,7 @@ export default function App() {
       opts?: {
         includeTerrainHeights?: boolean;
         includeTerrainSplat?: boolean;
+        includeMeshGeometry?: boolean;
         debounceKey?: string;
       }
     ) => {
@@ -547,6 +853,11 @@ export default function App() {
         selectedId: eng.selectedId,
         includeTerrainHeights: opts?.includeTerrainHeights,
         includeTerrainSplat: opts?.includeTerrainSplat,
+        includeMeshGeometry: opts?.includeMeshGeometry,
+        editModePolyMesh:
+          eng.editMode.active && eng.editMode.polyMesh
+            ? cloneMeshForEditSnapshot(eng.editMode.polyMesh)
+            : undefined,
       });
       pushUndoSnapshot(snap);
     },
@@ -572,8 +883,71 @@ export default function App() {
         eng.editingCollider && eng.editingCollider.goId === go.id
           ? eng.editingCollider.componentId
           : null;
-      syncColliderVisualizers(go, show, eng.selectedIds.includes(go.id), editCompId);
+      syncColliderVisualizers(go, show, eng.selectedIds.includes(go.id), editCompId, eng.gameObjects);
     }
+  }, []);
+
+  const syncObjectTransformGizmo = useCallback(() => {
+    const eng = engineRef.current;
+    if (!eng.transformControls || eng.editMode.active) return;
+
+    if (
+      eng.isPlaying ||
+      eng.editorTool === 'hand' ||
+      eng.sculpt.tool !== 'none' ||
+      eng.blenderScale !== null ||
+      eng.selectedIds.length === 0
+    ) {
+      eng.transformControls.detach();
+      return;
+    }
+
+    if (eng.selectedIds.length === 1) {
+      const sel = eng.gameObjects.find((g) => g.id === eng.selectedId) || null;
+      const isEditingThisCollider = Boolean(
+        sel && eng.editingCollider && eng.editingCollider.goId === sel.id
+      );
+      if (!sel || isEditingThisCollider || !eng.multiSelectPivot) {
+        eng.transformControls.detach();
+        return;
+      }
+
+      const center = new THREE.Vector3();
+      computeSelectionWorldCenter([sel], center);
+      eng.multiSelectPivot.position.copy(center);
+      sel.object3D.updateMatrixWorld(true);
+      sel.object3D.getWorldQuaternion(eng.multiSelectPivot.quaternion);
+      eng.multiSelectPivot.scale.set(1, 1, 1);
+      eng.multiSelectPivot.updateMatrixWorld(true);
+      eng.transformControls.attach(eng.multiSelectPivot);
+      return;
+    }
+
+    const selectedSet = new Set(eng.selectedIds);
+    const topSelected = eng.gameObjects.filter((g) => {
+      if (!selectedSet.has(g.id)) return false;
+      let pid = g.parentId ?? null;
+      while (pid) {
+        if (selectedSet.has(pid)) return false;
+        const p = eng.gameObjects.find((x) => x.id === pid);
+        pid = p?.parentId ?? null;
+      }
+      return true;
+    });
+
+    if (topSelected.length === 0 || !eng.multiSelectPivot) {
+      eng.transformControls.detach();
+      return;
+    }
+
+    const center = new THREE.Vector3();
+    computeSelectionWorldCenter(topSelected, center);
+
+    eng.multiSelectPivot.position.copy(center);
+    eng.multiSelectPivot.quaternion.identity();
+    eng.multiSelectPivot.scale.set(1, 1, 1);
+    eng.multiSelectPivot.updateMatrixWorld(true);
+    eng.transformControls.attach(eng.multiSelectPivot);
   }, []);
 
   const syncTerrainNeighborVisuals = useCallback(() => {
@@ -632,6 +1006,2391 @@ export default function App() {
     }
   }, []);
 
+  const findEditableMeshForGo = useCallback((go: GameObjectData | null | undefined): THREE.Mesh | null => {
+    if (!go || (go.type !== 'mesh' && go.type !== 'model')) return null;
+    if (go.object3D instanceof THREE.Mesh && !go.object3D.userData.editorOnly && go.object3D.geometry) {
+      return go.object3D;
+    }
+    let found: THREE.Mesh | null = null;
+    go.object3D.traverse((c) => {
+      if (!found && c instanceof THREE.Mesh && !c.userData.editorOnly && c.geometry) {
+        found = c;
+      }
+    });
+    return found;
+  }, []);
+
+  const syncEditStatsAndPivot = useCallback((attachGizmo = true) => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh || !em.targetMesh || !em.visuals) {
+      setEditSelectionCenter(null);
+      return;
+    }
+    const edgeMap = buildEdgeMap(em.polyMesh);
+    const selVerts = getSelectedVertexIds(
+      em.polyMesh,
+      em.selectionMode,
+      em.selVerts,
+      em.selEdges,
+      em.selFaces
+    );
+    setEditStats({
+      vertices: em.polyMesh.vertices.size,
+      edges: edgeMap.size,
+      faces: em.polyMesh.faces.size,
+      selectedVertices: selVerts.size,
+      selectedEdges: em.selEdges.size,
+      selectedFaces: em.selFaces.size,
+      seams: em.polyMesh.seamEdges.size,
+    });
+
+    em.visuals.syncTransform(em.targetMesh);
+    em.visuals.rebuildOverlays(
+      em.polyMesh,
+      em.selectionMode,
+      em.selVerts,
+      em.selEdges,
+      em.selFaces,
+      em.activeVertId,
+      em.xray
+    );
+
+    if (selVerts.size === 0) {
+      setEditSelectionCenter(null);
+      if (attachGizmo) eng.transformControls?.detach();
+      return;
+    }
+
+    const localCenter = new THREE.Vector3();
+    let count = 0;
+    for (const vid of selVerts) {
+      const v = em.polyMesh.vertices.get(vid);
+      if (v) {
+        localCenter.add(v.pos);
+        count++;
+      }
+    }
+    if (count > 0) localCenter.divideScalar(count);
+    setEditSelectionCenter({
+      x: Number(localCenter.x.toFixed(4)),
+      y: Number(localCenter.y.toFixed(4)),
+      z: Number(localCenter.z.toFixed(4)),
+    });
+
+    if (attachGizmo && !em.gizmoDrag) {
+      em.targetMesh.updateMatrixWorld(true);
+      const worldCenter = localCenter.clone().applyMatrix4(em.targetMesh.matrixWorld);
+      const meshQuat = new THREE.Quaternion();
+      em.targetMesh.getWorldQuaternion(meshQuat);
+      em.visuals.editPivot.position.copy(worldCenter);
+      em.visuals.editPivot.quaternion.copy(meshQuat);
+      em.visuals.editPivot.scale.set(1, 1, 1);
+      em.visuals.editPivot.updateMatrixWorld(true);
+
+      if (
+        eng.transformControls &&
+        !eng.isPlaying &&
+        eng.editorTool !== 'hand' &&
+        em.modal === null
+      ) {
+        eng.transformControls.attach(em.visuals.editPivot);
+      } else {
+        eng.transformControls?.detach();
+      }
+    }
+  }, []);
+
+  const commitPolyMeshToGeometry = useCallback(
+    (markCustomGeometry = true, attachGizmo = true) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh || !em.targetMesh) return;
+
+      const built = buildBufferGeometryFromPolyMesh(em.polyMesh);
+      em.targetMesh.geometry.dispose();
+      em.targetMesh.geometry = built.geometry;
+
+      if (markCustomGeometry && em.goId !== null) {
+        const go = eng.gameObjects.find((g) => g.id === em.goId);
+        if (go && go.meta.primitiveKind) {
+          go.meta.primitiveKind = undefined;
+        }
+      }
+
+      syncEditStatsAndPivot(attachGizmo);
+    },
+    [syncEditStatsAndPivot]
+  );
+
+  const pruneEditSelectionSets = useCallback(() => {
+    const em = engineRef.current.editMode;
+    if (!em.polyMesh) return;
+    for (const vid of Array.from(em.selVerts)) {
+      if (!em.polyMesh.vertices.has(vid)) em.selVerts.delete(vid);
+    }
+    if (em.activeVertId !== null && !em.polyMesh.vertices.has(em.activeVertId)) {
+      em.activeVertId = null;
+    }
+    const edgeMap = buildEdgeMap(em.polyMesh);
+    for (const ek of Array.from(em.selEdges)) {
+      if (!edgeMap.has(ek)) em.selEdges.delete(ek);
+    }
+    for (const fid of Array.from(em.selFaces)) {
+      if (!em.polyMesh.faces.has(fid)) em.selFaces.delete(fid);
+    }
+  }, []);
+
+  const exitEditMode = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active) return;
+
+    if (em.modal) {
+      em.polyMesh = em.modal.startMesh;
+      em.selVerts = new Set(em.modal.startVerts);
+      em.selEdges = new Set(em.modal.startEdges);
+      em.selFaces = new Set(em.modal.startFaces);
+      if (em.targetMesh) {
+        const built = buildBufferGeometryFromPolyMesh(em.polyMesh);
+        em.targetMesh.geometry.dispose();
+        em.targetMesh.geometry = built.geometry;
+      }
+      em.modal = null;
+    }
+
+    if (
+      em.polyMesh &&
+      em.targetMesh &&
+      ((em.polyMesh.hiddenFaces?.size ?? 0) > 0 || (em.polyMesh.hiddenVerts?.size ?? 0) > 0)
+    ) {
+      em.polyMesh.hiddenFaces?.clear();
+      em.polyMesh.hiddenVerts?.clear();
+      const built = buildBufferGeometryFromPolyMesh(em.polyMesh);
+      em.targetMesh.geometry.dispose();
+      em.targetMesh.geometry = built.geometry;
+    }
+
+    em.active = false;
+    em.goId = null;
+    em.targetMesh = null;
+    em.polyMesh = null;
+    em.selVerts.clear();
+    em.selEdges.clear();
+    em.selFaces.clear();
+    em.activeVertId = null;
+    em.gizmoDrag = null;
+    em.lastOperator = null;
+
+    if (em.visuals) {
+      em.visuals.setVisible(false);
+      em.visuals.setPreviewLines([]);
+      em.visuals.setSnapMarker(null);
+    }
+    if (eng.orbitControls) eng.orbitControls.enabled = true;
+    if (eng.renderer) {
+      eng.renderer.domElement.style.cursor = eng.editorTool === 'hand' ? 'grab' : 'default';
+    }
+
+    setEditModeActive(false);
+    setEditTargetGoId(null);
+    setEditModalTool('none');
+    setEditModalHud(null);
+    setEditPopupMenu(null);
+    setEditSelectionCenter(null);
+    setEditLastOperator(null);
+
+    syncObjectTransformGizmo();
+    refreshAllColliderVisualizers();
+  }, [refreshAllColliderVisualizers, syncObjectTransformGizmo]);
+
+  const enterEditMode = useCallback(
+    (targetGoId?: number) => {
+      const eng = engineRef.current;
+      if (eng.isPlaying) return;
+      const goId = targetGoId ?? eng.selectedId;
+      const go = eng.gameObjects.find((g) => g.id === goId);
+      const mesh = findEditableMeshForGo(go);
+      if (!go || !mesh) {
+        logConsole(
+          'Sélectionnez un objet Mesh ou Modèle pour activer le Mode Édition.',
+          'warn'
+        );
+        return;
+      }
+      if (eng.editMode.active && eng.editMode.goId === go.id) return;
+      if (eng.editMode.active) exitEditMode();
+
+      if (eng.selectedIds.length !== 1 || eng.selectedId !== go.id) {
+        eng.selectedIds = [go.id];
+        eng.selectedId = go.id;
+        setSelectedIds([go.id]);
+        setSelectedId(go.id);
+      }
+
+      eng.sculpt.tool = 'none';
+      setSculptToolState('none');
+      if (eng.terrainBrushGroup) eng.terrainBrushGroup.group.visible = false;
+      eng.editingCollider = null;
+      eng.colliderDrag = null;
+      setEditingCollider(null);
+
+      const polyMesh = polyMeshFromBufferGeometry(mesh.geometry);
+      const em = eng.editMode;
+      em.active = true;
+      em.goId = go.id;
+      em.targetMesh = mesh;
+      em.polyMesh = polyMesh;
+      em.selVerts.clear();
+      em.selEdges.clear();
+      em.selFaces.clear();
+      em.activeVertId = null;
+      em.modal = null;
+      em.gizmoDrag = null;
+      em.lastOperator = null;
+
+      commitPolyMeshToGeometry(false, true);
+      if (em.visuals) {
+        em.visuals.setVisible(true);
+        em.visuals.setPreviewLines([]);
+        em.visuals.setSnapMarker(null);
+      }
+
+      setEditModeActive(true);
+      setEditTargetGoId(go.id);
+      setEditSelectionMode(em.selectionMode);
+      setEditXray(em.xray);
+      setEditModalTool('none');
+      setEditModalHud(null);
+      setEditPopupMenu(null);
+      setEditLastOperator(null);
+      refreshAllColliderVisualizers();
+      logConsole(
+        `Mode Édition activé sur "${go.name}" (${polyMesh.vertices.size} sommets, ${polyMesh.faces.size} faces)`,
+        'ok'
+      );
+    },
+    [commitPolyMeshToGeometry, exitEditMode, findEditableMeshForGo, logConsole, refreshAllColliderVisualizers]
+  );
+
+  const toggleEditMode = useCallback(() => {
+    const eng = engineRef.current;
+    if (eng.editMode.active) {
+      exitEditMode();
+    } else {
+      enterEditMode();
+    }
+  }, [enterEditMode, exitEditMode]);
+
+  const setEditSelectionModeHandler = useCallback(
+    (nextMode: EditSelectionMode) => {
+      const em = engineRef.current.editMode;
+      if (!em.active || !em.polyMesh) return;
+      if (em.selectionMode !== nextMode) {
+        const converted = syncSelectionSetsAfterModeChange(
+          em.polyMesh,
+          em.selectionMode,
+          nextMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces
+        );
+        em.selVerts = converted.verts;
+        em.selEdges = converted.edges;
+        em.selFaces = converted.faces;
+        em.selectionMode = nextMode;
+        setEditSelectionMode(nextMode);
+        syncEditStatsAndPivot(true);
+      }
+    },
+    [syncEditStatsAndPivot]
+  );
+
+  const toggleEditXray = useCallback(() => {
+    const em = engineRef.current.editMode;
+    if (!em.active) return;
+    em.xray = !em.xray;
+    setEditXray(em.xray);
+    syncEditStatsAndPivot(false);
+  }, [syncEditStatsAndPivot]);
+
+  const executeEditOperatorRecord = useCallback(
+    (record: LastEditOperatorRecord): { islandCount: number; faceCount: number } | undefined => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.targetMesh) return undefined;
+
+      const working = cloneMeshForEditSnapshot(record.preMesh);
+      em.selectionMode = record.preSelectionMode;
+      setEditSelectionMode(record.preSelectionMode);
+      em.selVerts = new Set(record.preSelVerts);
+      em.selEdges = new Set(record.preSelEdges);
+      em.selFaces = new Set(record.preSelFaces);
+      em.activeVertId = record.preActiveVertId;
+
+      const p = record.params;
+      let uvStats: { islandCount: number; faceCount: number } | undefined;
+      let uvPreview: UvPreviewPolygon[] | undefined;
+
+      if (record.kind === 'grab') {
+        const dx = p.dx ?? 0;
+        const dy = p.dy ?? 0;
+        const dz = p.dz ?? 0;
+        const verts =
+          record.moveVerts ??
+          getSelectedVertexIds(
+            working,
+            record.preSelectionMode,
+            record.preSelVerts,
+            record.preSelEdges,
+            record.preSelFaces
+          );
+        for (const vid of verts) {
+          const v = working.vertices.get(vid);
+          if (v) {
+            v.pos.x += dx;
+            v.pos.y += dy;
+            v.pos.z += dz;
+          }
+        }
+      } else if (record.kind === 'rotate') {
+        const angleRad = THREE.MathUtils.degToRad(p.angleDeg ?? 0);
+        const pivot = record.localPivot ?? new THREE.Vector3();
+        let localAxis = (record.rotateViewLocalAxis ?? new THREE.Vector3(0, 0, 1)).clone();
+        if (p.rotateAxis === 'x' || p.rotateAxis === 'y' || p.rotateAxis === 'z') {
+          const worldAxis =
+            p.rotateAxis === 'x'
+              ? new THREE.Vector3(1, 0, 0)
+              : p.rotateAxis === 'y'
+              ? new THREE.Vector3(0, 1, 0)
+              : new THREE.Vector3(0, 0, 1);
+          if (record.meshMatrixWorld) {
+            const invWorld = record.meshMatrixWorld.clone().invert();
+            localAxis = worldAxis.transformDirection(invWorld).normalize();
+          } else {
+            localAxis = worldAxis;
+          }
+        }
+        const rotQuat = new THREE.Quaternion().setFromAxisAngle(localAxis, angleRad);
+        const rel = new THREE.Vector3();
+        const verts =
+          record.moveVerts ??
+          getSelectedVertexIds(
+            working,
+            record.preSelectionMode,
+            record.preSelVerts,
+            record.preSelEdges,
+            record.preSelFaces
+          );
+        for (const vid of verts) {
+          const v = working.vertices.get(vid);
+          if (v) {
+            rel.copy(v.pos).sub(pivot).applyQuaternion(rotQuat);
+            v.pos.copy(pivot).add(rel);
+          }
+        }
+      } else if (record.kind === 'scale') {
+        const sx = p.sx ?? 1;
+        const sy = p.sy ?? 1;
+        const sz = p.sz ?? 1;
+        const pivot = record.localPivot ?? new THREE.Vector3();
+        const verts =
+          record.moveVerts ??
+          getSelectedVertexIds(
+            working,
+            record.preSelectionMode,
+            record.preSelVerts,
+            record.preSelEdges,
+            record.preSelFaces
+          );
+        for (const vid of verts) {
+          const v = working.vertices.get(vid);
+          if (v) {
+            v.pos.set(
+              pivot.x + (v.pos.x - pivot.x) * sx,
+              pivot.y + (v.pos.y - pivot.y) * sy,
+              pivot.z + (v.pos.z - pivot.z) * sz
+            );
+          }
+        }
+      } else if (record.kind === 'extrude') {
+        const dist = p.distance ?? 0;
+        if (record.preSelectionMode === 'face' || record.preSelFaces.size > 0) {
+          const res = extrudeFacesRegion(working, record.preSelFaces);
+          em.selFaces = res.newFaceIds;
+          for (const vid of res.newVertIds) {
+            const v = working.vertices.get(vid);
+            if (v) v.pos.addScaledVector(res.avgNormal, dist);
+          }
+        } else if (record.preSelectionMode === 'edge') {
+          const res = extrudeEdges(working, record.preSelEdges);
+          em.selEdges = res.newEdgeKeys;
+          for (const vid of res.newVertIds) {
+            const v = working.vertices.get(vid);
+            if (v) v.pos.addScaledVector(res.avgNormal, dist);
+          }
+        } else {
+          const res = extrudeVertices(working, record.preSelVerts);
+          em.selVerts = res.newVertIds;
+          const n = new THREE.Vector3(0, 1, 0);
+          for (const vid of res.newVertIds) {
+            const v = working.vertices.get(vid);
+            if (v) v.pos.addScaledVector(n, dist);
+          }
+        }
+      } else if (record.kind === 'extrude_individual') {
+        const dist = p.distance ?? 0;
+        const res = extrudeFacesIndividual(working, record.preSelFaces);
+        em.selFaces = res.newFaceIds;
+        for (const grp of res.groups) {
+          for (const vid of grp.vertIds) {
+            const v = working.vertices.get(vid);
+            if (v) v.pos.addScaledVector(grp.normal, dist);
+          }
+        }
+      } else if (record.kind === 'inset') {
+        const targetFaces = record.targetFaces ?? record.preSelFaces;
+        const res = insetFaces(working, targetFaces, p.thickness ?? 0.18, p.depth ?? 0);
+        em.selFaces = res.newFaceIds;
+      } else if (record.kind === 'bevel') {
+        const edgeKeys = record.bevelEdgeKeys ?? record.preSelEdges;
+        const res = bevelEdges(working, edgeKeys, p.width ?? 0.06, p.segments ?? 1);
+        if (record.preSelectionMode === 'face') {
+          em.selFaces = res.newFaceIds;
+        }
+      } else if (record.kind === 'loop_cut') {
+        if (record.loopCutStartEdgeKey) {
+          const ring = findLoopCutRing(working, record.loopCutStartEdgeKey);
+          if (ring.length > 0) {
+            const cuts = p.cuts ?? 1;
+            const slide = p.slide ?? 0.5;
+            const res = applyLoopCut(working, ring, cuts, slide);
+            if (res.newEdgeKeys.size > 0) {
+              em.selEdges = res.newEdgeKeys;
+              em.selectionMode = 'edge';
+              setEditSelectionMode('edge');
+            }
+          }
+        }
+      } else if (record.kind === 'subdivide') {
+        const res = subdivideSelection(
+          working,
+          record.preSelectionMode,
+          record.preSelVerts,
+          record.preSelEdges,
+          record.preSelFaces,
+          p.cuts ?? 1,
+          p.smooth ?? 0
+        );
+        if (record.preSelectionMode === 'face' && res.newFaceIds.size > 0) {
+          em.selFaces = res.newFaceIds;
+        } else if (record.preSelectionMode === 'edge' && res.newEdgeKeys.size > 0) {
+          em.selEdges = res.newEdgeKeys;
+        } else if (record.preSelectionMode === 'vertex' && res.newVertIds.size > 0) {
+          em.selVerts = res.newVertIds;
+        }
+      } else if (record.kind === 'smooth_verts') {
+        const verts = getSelectedVertexIds(
+          working,
+          record.preSelectionMode,
+          record.preSelVerts,
+          record.preSelEdges,
+          record.preSelFaces
+        );
+        smoothSelectedVertices(working, verts, p.factor ?? 0.5, p.repeat ?? 1);
+      } else if (record.kind === 'poke') {
+        const res = pokeFaces(working, record.preSelFaces, p.pokeOffset ?? 0);
+        if (record.preSelectionMode === 'face' && record.preSelFaces.size > 0) {
+          em.selFaces = res.newFaceIds;
+        }
+      } else if (record.kind === 'merge_distance') {
+        const allVerts = new Set(working.vertices.keys());
+        mergeVertices(working, allVerts, 'distance', record.preActiveVertId, p.threshold ?? 0.01);
+      } else if (
+        record.kind === 'uv_unwrap' ||
+        record.kind === 'uv_smart_project' ||
+        record.kind === 'uv_cube_project' ||
+        record.kind === 'uv_cylinder_project' ||
+        record.kind === 'uv_sphere_project' ||
+        record.kind === 'uv_project_view' ||
+        record.kind === 'uv_reset'
+      ) {
+        const resolved = resolveUvTargetFaces(
+          working,
+          record.preSelectionMode,
+          record.preSelVerts,
+          record.preSelEdges,
+          record.preSelFaces,
+          p.selectedOnly ?? false
+        );
+        if (record.kind === 'uv_unwrap') {
+          uvStats = uvUnwrapIslands(working, resolved.faceIds, {
+            method: p.uvMethod ?? 'angle_based',
+            margin: p.islandMargin ?? 0.02,
+          });
+        } else if (record.kind === 'uv_smart_project') {
+          uvStats = smartUvProject(working, resolved.faceIds, {
+            angleLimitDeg: p.angleLimit ?? 66,
+            islandMargin: p.islandMargin ?? 0.02,
+            areaWeight: p.areaWeight ?? 0,
+            scaleToBounds: p.scaleToBounds ?? true,
+          });
+        } else if (record.kind === 'uv_cube_project') {
+          uvStats = cubeUvProjection(working, resolved.faceIds, {
+            cubeSize: p.cubeSize ?? 1,
+            scaleToBounds: p.scaleToBounds ?? true,
+          });
+        } else if (record.kind === 'uv_cylinder_project') {
+          uvStats = cylinderUvProjection(working, resolved.faceIds, {
+            axis: p.uvAxis ?? 'y',
+          });
+        } else if (record.kind === 'uv_sphere_project') {
+          uvStats = sphereUvProjection(working, resolved.faceIds, {
+            axis: p.uvAxis ?? 'y',
+          });
+        } else if (record.kind === 'uv_project_view') {
+          uvStats = projectFromViewUv(
+            working,
+            resolved.faceIds,
+            record.meshMatrixWorld ?? em.targetMesh.matrixWorld,
+            record.camProjViewMatrix ?? new THREE.Matrix4(),
+            p.scaleToBounds ?? false
+          );
+        } else {
+          uvStats = resetUvFaces(working, resolved.faceIds);
+        }
+        uvPreview = buildUvPreviewPolygons(working, em.selFaces);
+      }
+
+      em.polyMesh = working;
+      pruneEditSelectionSets();
+      commitPolyMeshToGeometry(true, true);
+      refreshAllColliderVisualizers();
+      syncReactObjects();
+
+      em.lastOperator = record;
+      setEditLastOperator({
+        id: record.id,
+        kind: record.kind,
+        label: record.label,
+        params: { ...record.params },
+        uvStats,
+        uvPreview,
+      });
+
+      return uvStats;
+    },
+    [
+      commitPolyMeshToGeometry,
+      pruneEditSelectionSets,
+      refreshAllColliderVisualizers,
+      syncReactObjects,
+    ]
+  );
+
+  const handleEditOperatorParamsChange = useCallback(
+    (nextParams: EditOperatorParams) => {
+      const em = engineRef.current.editMode;
+      if (!em.active || !em.lastOperator) return;
+      const updatedRecord: LastEditOperatorRecord = {
+        ...em.lastOperator,
+        params: { ...nextParams },
+      };
+      executeEditOperatorRecord(updatedRecord);
+    },
+    [executeEditOperatorRecord]
+  );
+
+  const dismissEditOperatorPanel = useCallback(() => {
+    engineRef.current.editMode.lastOperator = null;
+    setEditLastOperator(null);
+  }, []);
+
+  const handleEditUvUnwrap = useCallback(
+    (method: UvUnwrapMethod) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh || !em.targetMesh) return;
+      setEditPopupMenu(null);
+
+      const snap = captureUndoSnapshot({
+        label: `UV (${method})`,
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+
+      const activeCam = eng.activeEditorCamera || eng.editorCamera;
+      em.targetMesh.updateMatrixWorld(true);
+      const camProjViewMatrix = new THREE.Matrix4();
+      if (activeCam) {
+        activeCam.updateMatrixWorld(true);
+        camProjViewMatrix.multiplyMatrices(
+          activeCam.projectionMatrix,
+          activeCam.matrixWorldInverse
+        );
+      }
+
+      const preMesh = cloneMeshForEditSnapshot(em.polyMesh);
+      let kind: EditOperatorKind = 'uv_unwrap';
+      let label = 'Unwrap UV';
+      let params: EditOperatorParams = {
+        uvMethod: 'angle_based',
+        islandMargin: 0.02,
+        selectedOnly: false,
+      };
+
+      if (method === 'smart_project') {
+        kind = 'uv_smart_project';
+        label = 'Smart UV Project';
+        params = {
+          angleLimit: 66,
+          islandMargin: 0.02,
+          areaWeight: 0,
+          scaleToBounds: true,
+          selectedOnly: false,
+        };
+      } else if (method === 'cube_projection') {
+        kind = 'uv_cube_project';
+        label = 'Cube Projection';
+        params = {
+          cubeSize: 1,
+          scaleToBounds: true,
+          selectedOnly: false,
+        };
+      } else if (method === 'cylinder_projection') {
+        kind = 'uv_cylinder_project';
+        label = 'Cylinder Projection';
+        params = {
+          uvAxis: 'y',
+          selectedOnly: false,
+        };
+      } else if (method === 'sphere_projection') {
+        kind = 'uv_sphere_project';
+        label = 'Sphere Projection';
+        params = {
+          uvAxis: 'y',
+          selectedOnly: false,
+        };
+      } else if (method === 'project_from_view' || method === 'project_from_view_bounds') {
+        kind = 'uv_project_view';
+        label =
+          method === 'project_from_view_bounds'
+            ? 'Project from View (Bounds)'
+            : 'Project from View';
+        params = {
+          scaleToBounds: method === 'project_from_view_bounds',
+          selectedOnly: false,
+        };
+      } else if (method === 'reset') {
+        kind = 'uv_reset';
+        label = 'Reset UV';
+        params = {
+          selectedOnly: false,
+        };
+      }
+
+      const record: LastEditOperatorRecord = {
+        id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        kind,
+        label,
+        preMesh,
+        preSelVerts: new Set(em.selVerts),
+        preSelEdges: new Set(em.selEdges),
+        preSelFaces: new Set(em.selFaces),
+        preSelectionMode: em.selectionMode,
+        preActiveVertId: em.activeVertId,
+        params,
+        meshMatrixWorld: em.targetMesh.matrixWorld.clone(),
+        camProjViewMatrix,
+      };
+
+      const res = executeEditOperatorRecord(record);
+      pushUndoSnapshot(snap);
+      if (res) {
+        logConsole(
+          `${label} appliqué : ${res.islandCount} îlot(s) sur ${res.faceCount} face(s)`,
+          'ok'
+        );
+      }
+    },
+    [executeEditOperatorRecord, logConsole, pushUndoSnapshot]
+  );
+
+  const handleEditMarkSeam = useCallback(
+    (mark: boolean) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh) return;
+      setEditPopupMenu(null);
+
+      const snap = captureUndoSnapshot({
+        label: mark ? 'Marquer Couture UV' : 'Effacer Couture UV',
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+
+      const changed = markSeamEdges(
+        em.polyMesh,
+        em.selectionMode,
+        em.selVerts,
+        em.selEdges,
+        em.selFaces,
+        mark
+      );
+
+      if (changed === 0) {
+        logConsole(
+          mark
+            ? 'Sélectionnez des arêtes (ou faces) pour marquer une couture UV.'
+            : 'Aucune couture UV dans la sélection.',
+          'warn'
+        );
+        return;
+      }
+
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      logConsole(
+        mark
+          ? `${changed} couture(s) UV marquée(s) (rouge)`
+          : `${changed} couture(s) UV effacée(s)`,
+        'ok'
+      );
+    },
+    [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot]
+  );
+
+  const cancelEditModal = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.modal) return;
+
+    const modal = em.modal;
+    const needsGeometryRestore = [
+      'grab',
+      'rotate',
+      'scale',
+      'extrude',
+      'extrude_individual',
+      'inset',
+      'bevel',
+      'loop_cut',
+    ].includes(modal.tool);
+
+    if (needsGeometryRestore && em.targetMesh) {
+      em.polyMesh = modal.startMesh;
+      em.selVerts = new Set(modal.startVerts);
+      em.selEdges = new Set(modal.startEdges);
+      em.selFaces = new Set(modal.startFaces);
+      const built = buildBufferGeometryFromPolyMesh(em.polyMesh);
+      em.targetMesh.geometry.dispose();
+      em.targetMesh.geometry = built.geometry;
+    }
+
+    em.modal = null;
+    if (em.visuals) {
+      em.visuals.setPreviewLines([]);
+      em.visuals.setSnapMarker(null);
+    }
+    if (eng.orbitControls) eng.orbitControls.enabled = true;
+    if (eng.renderer) {
+      eng.renderer.domElement.style.cursor = eng.editorTool === 'hand' ? 'grab' : 'default';
+    }
+    setEditModalTool('none');
+    setEditModalHud(null);
+    syncEditStatsAndPivot(true);
+  }, [syncEditStatsAndPivot]);
+
+  const confirmEditModal = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.modal || !em.polyMesh || !em.targetMesh) return;
+
+    const modal = em.modal;
+
+    if (modal.tool === 'knife') {
+      if (modal.knifePoints.length < 2) {
+        logConsole('Placez au moins 2 points de coupe sur le maillage.', 'warn');
+        return;
+      }
+      const activeCam = eng.activeEditorCamera || eng.editorCamera;
+      em.targetMesh.updateMatrixWorld(true);
+      const camLocal = activeCam
+        ? em.targetMesh.worldToLocal(activeCam.position.clone())
+        : new THREE.Vector3(0, 5, 10);
+      const res = applyKnifeCut(em.polyMesh, modal.knifePoints, camLocal);
+      if (res.newEdgeKeys.size > 0 || res.cutCount > 0) {
+        if (em.selectionMode === 'edge') {
+          em.selEdges = res.newEdgeKeys;
+        }
+        commitPolyMeshToGeometry(true, false);
+        pushUndoSnapshot(modal.undoSnap);
+        refreshAllColliderVisualizers();
+        em.lastOperator = null;
+        setEditLastOperator(null);
+        logConsole(`Coupe Couteau appliquée (${res.cutCount} face(s) coupée(s))`, 'ok');
+      }
+    } else if (modal.tool === 'loop_cut') {
+      if (modal.loopCutPhase === 'slide' && modal.loopCutRing && modal.loopCutRing.length > 0) {
+        pushUndoSnapshot(modal.undoSnap);
+        refreshAllColliderVisualizers();
+        syncReactObjects();
+        const opRecord: LastEditOperatorRecord = {
+          id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'loop_cut',
+          label: 'Loop Cut and Slide',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: 'edge',
+          preActiveVertId: em.activeVertId,
+          loopCutStartEdgeKey: modal.loopCutStartEdgeKey,
+          params: {
+            cuts: modal.loopCutCuts,
+            slide: Number(modal.loopCutSlideT.toFixed(3)),
+          },
+        };
+        em.lastOperator = opRecord;
+        setEditLastOperator({
+          id: opRecord.id,
+          kind: opRecord.kind,
+          label: opRecord.label,
+          params: { ...opRecord.params },
+        });
+        logConsole(
+          `Loop Cut appliqué (${modal.loopCutCuts} coupe(s), pos ${((modal.loopCutSlideT - 0.5) * 2).toFixed(2)})`,
+          'ok'
+        );
+      }
+    } else if (modal.tool !== 'box_select') {
+      pushUndoSnapshot(modal.undoSnap);
+      refreshAllColliderVisualizers();
+      syncReactObjects();
+
+      let opRecord: LastEditOperatorRecord | null = null;
+      const opId = `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      em.targetMesh.updateMatrixWorld(true);
+
+      if (modal.tool === 'grab') {
+        opRecord = {
+          id: opId,
+          kind: 'grab',
+          label: 'Déplacer (Move)',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          moveVerts: new Set(modal.moveVerts),
+          params: {
+            dx: Number(modal.lastDeltaLocal.x.toFixed(4)),
+            dy: Number(modal.lastDeltaLocal.y.toFixed(4)),
+            dz: Number(modal.lastDeltaLocal.z.toFixed(4)),
+          },
+        };
+      } else if (modal.tool === 'rotate') {
+        opRecord = {
+          id: opId,
+          kind: 'rotate',
+          label: 'Rotation (Rotate)',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          moveVerts: new Set(modal.moveVerts),
+          localPivot: modal.localPivot.clone(),
+          rotateViewLocalAxis: modal.lastRotateLocalAxis.clone(),
+          meshMatrixWorld: em.targetMesh.matrixWorld.clone(),
+          params: {
+            angleDeg: Number(modal.lastAngleDeg.toFixed(2)),
+            rotateAxis: modal.lastRotateAxis,
+          },
+        };
+      } else if (modal.tool === 'scale') {
+        opRecord = {
+          id: opId,
+          kind: 'scale',
+          label: 'Échelle (Resize)',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          moveVerts: new Set(modal.moveVerts),
+          localPivot: modal.localPivot.clone(),
+          params: {
+            sx: Number(modal.lastScaleVec.x.toFixed(4)),
+            sy: Number(modal.lastScaleVec.y.toFixed(4)),
+            sz: Number(modal.lastScaleVec.z.toFixed(4)),
+          },
+        };
+      } else if (modal.tool === 'extrude' || modal.tool === 'extrude_individual') {
+        opRecord = {
+          id: opId,
+          kind: modal.tool,
+          label:
+            modal.tool === 'extrude_individual'
+              ? 'Extrude Individual Faces'
+              : 'Extrude Region',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          params: {
+            distance: Number(modal.lastExtrudeDist.toFixed(4)),
+          },
+        };
+      } else if (modal.tool === 'inset') {
+        opRecord = {
+          id: opId,
+          kind: 'inset',
+          label: 'Inset Faces',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          targetFaces: new Set(modal.startFaces),
+          params: {
+            thickness: Number(modal.lastInsetThickness.toFixed(3)),
+            depth: 0,
+          },
+        };
+      } else if (modal.tool === 'bevel') {
+        opRecord = {
+          id: opId,
+          kind: 'bevel',
+          label: 'Bevel',
+          preMesh: modal.startMesh,
+          preSelVerts: new Set(modal.startVerts),
+          preSelEdges: new Set(modal.startEdges),
+          preSelFaces: new Set(modal.startFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          bevelEdgeKeys: new Set(modal.bevelEdgeKeys),
+          params: {
+            width: Number(modal.bevelWidth.toFixed(4)),
+            segments: modal.bevelSegments,
+          },
+        };
+      }
+
+      if (opRecord) {
+        em.lastOperator = opRecord;
+        setEditLastOperator({
+          id: opRecord.id,
+          kind: opRecord.kind,
+          label: opRecord.label,
+          params: { ...opRecord.params },
+        });
+      }
+    }
+
+    em.modal = null;
+    if (em.visuals) {
+      em.visuals.setPreviewLines([]);
+      em.visuals.setSnapMarker(null);
+    }
+    if (eng.orbitControls) eng.orbitControls.enabled = true;
+    if (eng.renderer) {
+      eng.renderer.domElement.style.cursor = eng.editorTool === 'hand' ? 'grab' : 'default';
+    }
+    setEditModalTool('none');
+    setEditModalHud(null);
+    syncEditStatsAndPivot(true);
+  }, [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot, refreshAllColliderVisualizers, syncEditStatsAndPivot, syncReactObjects]);
+
+  const updateEditModalTool = useCallback(
+    (clientX: number, clientY: number, shiftKey: boolean) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      const activeCam = eng.activeEditorCamera || eng.editorCamera;
+      if (!em.active || !em.modal || !em.polyMesh || !em.targetMesh || !eng.renderer || !activeCam) {
+        return;
+      }
+      const modal = em.modal;
+      modal.lastClientX = clientX;
+      modal.lastClientY = clientY;
+      const rect = eng.renderer.domElement.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+
+      if (modal.tool === 'box_select') {
+        if (modal.boxDragging) {
+          const x = Math.min(modal.boxStartX, mx);
+          const y = Math.min(modal.boxStartY, my);
+          const w = Math.abs(mx - modal.boxStartX);
+          const h = Math.abs(my - modal.boxStartY);
+          setEditModalHud({
+            tool: 'box_select',
+            axis: 'all',
+            valueLabel: `${Math.round(w)} × ${Math.round(h)} px`,
+            subLabel: 'Boîte de Sélection (B)',
+            hint: 'Relâchez · Shift = Ajouter à la sélection',
+            boxRect: { x, y, w, h },
+          });
+        }
+        return;
+      }
+
+      if (modal.tool === 'loop_cut') {
+        if (modal.loopCutPhase === 'slide' && modal.loopCutRing && modal.loopCutSlideSpan) {
+          em.targetMesh.updateMatrixWorld(true);
+          const worldA = modal.loopCutSlideSpan.aLocal
+            .clone()
+            .applyMatrix4(em.targetMesh.matrixWorld);
+          const worldB = modal.loopCutSlideSpan.bLocal
+            .clone()
+            .applyMatrix4(em.targetMesh.matrixWorld);
+          const pA = worldA.project(activeCam);
+          const pB = worldB.project(activeCam);
+          const ax = (pA.x * 0.5 + 0.5) * rect.width;
+          const ay = (-pA.y * 0.5 + 0.5) * rect.height;
+          const bx = (pB.x * 0.5 + 0.5) * rect.width;
+          const by = (-pB.y * 0.5 + 0.5) * rect.height;
+
+          const vx = bx - ax;
+          const vy = by - ay;
+          const lenSq = vx * vx + vy * vy;
+          const anchorX = modal.loopCutSlideAnchorX ?? clientX;
+          const anchorY = modal.loopCutSlideAnchorY ?? clientY;
+          const mdx = clientX - anchorX;
+          const mdy = clientY - anchorY;
+          const precision = shiftKey ? 0.25 : 1;
+          const dt =
+            lenSq > 36
+              ? ((mdx * vx + mdy * vy) / lenSq) * precision
+              : (mdx / 120) * precision;
+          const slideT = THREE.MathUtils.clamp(0.5 + dt, 0.02, 0.98);
+          modal.loopCutSlideT = slideT;
+
+          const working = cloneMeshForEditSnapshot(modal.startMesh);
+          const res = applyLoopCut(working, modal.loopCutRing, modal.loopCutCuts, slideT);
+          em.polyMesh = working;
+          em.selEdges = res.newEdgeKeys;
+          if (em.selectionMode !== 'edge') {
+            em.selectionMode = 'edge';
+            setEditSelectionMode('edge');
+          }
+          commitPolyMeshToGeometry(true, false);
+
+          const lines = computeLoopCutPreviewLines(
+            modal.startMesh,
+            modal.loopCutRing,
+            modal.loopCutCuts,
+            slideT
+          );
+          em.visuals?.setPreviewLines(lines, 0x38bdf8);
+
+          const factor = (slideT - 0.5) * 2;
+          setEditModalHud({
+            tool: 'loop_cut',
+            axis: 'all',
+            valueLabel: `Gliss. ${factor >= 0 ? '+' : ''}${factor.toFixed(2)}`,
+            subLabel: 'Loop Cut & Slide (Ctrl+R)',
+            hint: 'Glisser : Positionner · Clic G : Valider · Clic D : Centrer · Échap : Annuler',
+            loopCutCount: modal.loopCutCuts,
+            guideLine: {
+              x1: anchorX - rect.left,
+              y1: anchorY - rect.top,
+              x2: mx,
+              y2: my,
+            },
+          });
+          return;
+        }
+
+        const hit = pickLoopCutEdge({
+          clientX,
+          clientY,
+          renderer: eng.renderer,
+          camera: activeCam,
+          targetMesh: em.targetMesh,
+          polyMesh: em.polyMesh,
+        });
+        modal.loopCutHover = hit;
+        modal.loopCutSlideT = 0.5;
+        if (hit) {
+          const ring = findLoopCutRing(em.polyMesh, hit.edgeKey);
+          const lines = computeLoopCutPreviewLines(
+            em.polyMesh,
+            ring,
+            modal.loopCutCuts,
+            0.5
+          );
+          em.visuals?.setPreviewLines(lines, 0x38bdf8);
+        } else {
+          em.visuals?.setPreviewLines([]);
+        }
+        setEditModalHud({
+          tool: 'loop_cut',
+          axis: 'all',
+          valueLabel: hit ? `${modal.loopCutCuts} boucle(s) · Centre` : 'Survolez une arête',
+          subLabel: 'Loop Cut (Ctrl+R)',
+          hint: 'Molette / +/- : Coupes · Clic G : Placer / Glisser · Échap : Annuler',
+          loopCutCount: modal.loopCutCuts,
+        });
+        return;
+      }
+
+      if (modal.tool === 'knife') {
+        const snap = pickKnifeSnapPoint({
+          clientX,
+          clientY,
+          renderer: eng.renderer,
+          camera: activeCam,
+          targetMesh: em.targetMesh,
+          polyMesh: em.polyMesh,
+        });
+        const markerColor =
+          snap?.snapKind === 'vertex'
+            ? 0xfbbf24
+            : snap?.snapKind === 'edge'
+            ? 0x38bdf8
+            : 0x34d399;
+        em.visuals?.setSnapMarker(snap ? snap.localPos : null, markerColor);
+
+        const segPts: THREE.Vector3[] = [];
+        for (let i = 0; i < modal.knifePoints.length - 1; i++) {
+          segPts.push(modal.knifePoints[i].localPos, modal.knifePoints[i + 1].localPos);
+        }
+        if (modal.knifePoints.length > 0 && snap) {
+          segPts.push(modal.knifePoints[modal.knifePoints.length - 1].localPos, snap.localPos);
+        }
+        em.visuals?.setPreviewLines(segPts, 0x34d399);
+
+        setEditModalHud({
+          tool: 'knife',
+          axis: 'all',
+          valueLabel: `${modal.knifePoints.length} point(s)`,
+          subLabel: 'Couteau / Cut Tool (K)',
+          hint: 'Clic : Poser point (Sommet/Arête/Face) · Entrée : Couper · Échap : Annuler',
+          knifePointCount: modal.knifePoints.length,
+        });
+        return;
+      }
+
+      const precision = shiftKey ? 0.25 : 1;
+      em.targetMesh.updateMatrixWorld(true);
+      const invWorld = em.targetMesh.matrixWorld.clone().invert();
+
+      if (modal.tool === 'grab') {
+        const camForward = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCam.quaternion);
+        const dragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(
+          camForward,
+          modal.worldPivot
+        );
+
+        const getPlanePoint = (cx: number, cy: number): THREE.Vector3 | null => {
+          const ndc = new THREE.Vector2(
+            ((cx - rect.left) / rect.width) * 2 - 1,
+            -((cy - rect.top) / rect.height) * 2 + 1
+          );
+          const rc = new THREE.Raycaster();
+          rc.setFromCamera(ndc, activeCam);
+          const out = new THREE.Vector3();
+          return rc.ray.intersectPlane(dragPlane, out);
+        };
+
+        const p0 = getPlanePoint(modal.startClientX, modal.startClientY);
+        const p1 = getPlanePoint(clientX, clientY);
+        const worldDelta = new THREE.Vector3();
+        if (p0 && p1) {
+          worldDelta.subVectors(p1, p0).multiplyScalar(precision);
+        }
+
+        if (modal.axis === 'x') {
+          worldDelta.y = 0;
+          worldDelta.z = 0;
+        } else if (modal.axis === 'y') {
+          worldDelta.x = 0;
+          worldDelta.z = 0;
+        } else if (modal.axis === 'z') {
+          worldDelta.x = 0;
+          worldDelta.y = 0;
+        } else if (modal.axis === 'yz') {
+          worldDelta.x = 0;
+        } else if (modal.axis === 'xz') {
+          worldDelta.y = 0;
+        } else if (modal.axis === 'xy') {
+          worldDelta.z = 0;
+        }
+
+        const localDelta = worldDelta.clone().transformDirection(invWorld);
+        // Preserve world distance magnitude scaled by targetMesh inverse scale
+        const invMat3 = new THREE.Matrix3().setFromMatrix4(invWorld);
+        localDelta.copy(worldDelta).applyMatrix3(invMat3);
+        modal.lastDeltaLocal.copy(localDelta);
+
+        for (const vid of modal.moveVerts) {
+          const orig = modal.startVertPositions.get(vid);
+          const v = em.polyMesh.vertices.get(vid);
+          if (orig && v) {
+            v.pos.copy(orig).add(localDelta);
+          }
+        }
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: 'grab',
+          axis: modal.axis,
+          valueLabel: `Δ(${worldDelta.x.toFixed(2)}, ${worldDelta.y.toFixed(2)}, ${worldDelta.z.toFixed(2)})`,
+          subLabel: 'Déplacer (G)',
+          hint: 'X / Y / Z : Axe · Clic / Entrée : Valider · Échap : Annuler',
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+        return;
+      }
+
+      if (modal.tool === 'rotate') {
+        const a0 = Math.atan2(
+          modal.startClientY - modal.screenCenter.y,
+          modal.startClientX - modal.screenCenter.x
+        );
+        const a1 = Math.atan2(my - modal.screenCenter.y, mx - modal.screenCenter.x);
+        let dAngle = a1 - a0;
+        if (dAngle > Math.PI) dAngle -= Math.PI * 2;
+        if (dAngle < -Math.PI) dAngle += Math.PI * 2;
+        const angleRad = -dAngle * precision;
+
+        const worldAxis = new THREE.Vector3(0, 0, -1).applyQuaternion(activeCam.quaternion);
+        if (modal.axis === 'x') worldAxis.set(1, 0, 0);
+        else if (modal.axis === 'y') worldAxis.set(0, 1, 0);
+        else if (modal.axis === 'z') worldAxis.set(0, 0, 1);
+
+        const localAxis = worldAxis.clone().transformDirection(invWorld).normalize();
+        const rotQuat = new THREE.Quaternion().setFromAxisAngle(localAxis, angleRad);
+        modal.lastAngleDeg = Number(THREE.MathUtils.radToDeg(angleRad).toFixed(2));
+        modal.lastRotateAxis =
+          modal.axis === 'x' || modal.axis === 'y' || modal.axis === 'z' ? modal.axis : 'view';
+        modal.lastRotateLocalAxis.copy(localAxis);
+        const rel = new THREE.Vector3();
+
+        for (const vid of modal.moveVerts) {
+          const orig = modal.startVertPositions.get(vid);
+          const v = em.polyMesh.vertices.get(vid);
+          if (orig && v) {
+            rel.copy(orig).sub(modal.localPivot).applyQuaternion(rotQuat);
+            v.pos.copy(modal.localPivot).add(rel);
+          }
+        }
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: 'rotate',
+          axis: modal.axis,
+          valueLabel: `${THREE.MathUtils.radToDeg(angleRad).toFixed(1)}°`,
+          subLabel: 'Rotation (R)',
+          hint: 'X / Y / Z : Axe · Clic / Entrée : Valider · Échap : Annuler',
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+        return;
+      }
+
+      if (modal.tool === 'scale') {
+        const curDist = Math.hypot(mx - modal.screenCenter.x, my - modal.screenCenter.y);
+        const rawFactor =
+          modal.startDist >= 20
+            ? curDist / modal.startDist
+            : 1 + (curDist - modal.startDist) * 0.012;
+        const factor = THREE.MathUtils.clamp(1 + (rawFactor - 1) * precision, 0.01, 25);
+
+        const sx = modal.axis === 'all' || modal.axis === 'x' || modal.axis === 'xy' || modal.axis === 'xz' ? factor : 1;
+        const sy = modal.axis === 'all' || modal.axis === 'y' || modal.axis === 'xy' || modal.axis === 'yz' ? factor : 1;
+        const sz = modal.axis === 'all' || modal.axis === 'z' || modal.axis === 'xz' || modal.axis === 'yz' ? factor : 1;
+        modal.lastScaleVec.set(sx, sy, sz);
+
+        for (const vid of modal.moveVerts) {
+          const orig = modal.startVertPositions.get(vid);
+          const v = em.polyMesh.vertices.get(vid);
+          if (orig && v) {
+            v.pos.set(
+              modal.localPivot.x + (orig.x - modal.localPivot.x) * sx,
+              modal.localPivot.y + (orig.y - modal.localPivot.y) * sy,
+              modal.localPivot.z + (orig.z - modal.localPivot.z) * sz
+            );
+          }
+        }
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: 'scale',
+          axis: modal.axis,
+          valueLabel: `×${factor.toFixed(2)}`,
+          subLabel: 'Échelle (S)',
+          hint: 'X / Y / Z : Axe · Clic / Entrée : Valider · Échap : Annuler',
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+        return;
+      }
+
+      if (modal.tool === 'extrude' || modal.tool === 'extrude_individual') {
+        const worldNormal = modal.extrudeNormalLocal
+          .clone()
+          .transformDirection(em.targetMesh.matrixWorld)
+          .normalize();
+        const pCenter = modal.worldPivot.clone().project(activeCam);
+        const pTip = modal.worldPivot.clone().add(worldNormal).project(activeCam);
+        const sdx = (pTip.x - pCenter.x) * 0.5 * rect.width;
+        const sdy = -(pTip.y - pCenter.y) * 0.5 * rect.height;
+        const sLen = Math.hypot(sdx, sdy);
+
+        const mdx = clientX - modal.startClientX;
+        const mdy = clientY - modal.startClientY;
+        const camDist = modal.worldPivot.distanceTo(activeCam.position);
+        const worldPerPx = Math.max(0.002, camDist * 0.0022);
+        const dist =
+          sLen > 6
+            ? ((mdx * sdx + mdy * sdy) / sLen) * worldPerPx * precision
+            : (mdx - mdy) * worldPerPx * precision;
+        modal.lastExtrudeDist = Number(dist.toFixed(4));
+
+        if (modal.tool === 'extrude_individual' && modal.extrudeIndividualGroups) {
+          for (const grp of modal.extrudeIndividualGroups) {
+            for (const vid of grp.vertIds) {
+              const orig = modal.startVertPositions.get(vid);
+              const v = em.polyMesh.vertices.get(vid);
+              if (orig && v) {
+                v.pos.copy(orig).addScaledVector(grp.normal, dist);
+              }
+            }
+          }
+        } else {
+          for (const vid of modal.moveVerts) {
+            const orig = modal.startVertPositions.get(vid);
+            const v = em.polyMesh.vertices.get(vid);
+            if (orig && v) {
+              v.pos.copy(orig).addScaledVector(modal.extrudeNormalLocal, dist);
+            }
+          }
+        }
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: modal.tool,
+          axis: modal.axis,
+          valueLabel: `${dist.toFixed(3)} m`,
+          subLabel: modal.tool === 'extrude_individual' ? 'Extruder Faces Ind.' : 'Extruder (E)',
+          hint: 'X / Y / Z : Axe libre · Clic / Entrée : Valider · Échap : Annuler',
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+        return;
+      }
+
+      if (modal.tool === 'inset') {
+        const curDist = Math.hypot(mx - modal.screenCenter.x, my - modal.screenCenter.y);
+        const base = Math.max(modal.startDist, 45);
+        const amount = THREE.MathUtils.clamp(
+          (0.18 + (base - curDist) / Math.max(base * 1.4, 90)) * (shiftKey ? 0.5 : 1),
+          0.02,
+          0.88
+        );
+        modal.lastInsetThickness = Number(amount.toFixed(3));
+        const working = cloneMeshForEditSnapshot(modal.startMesh);
+        const res = insetFaces(working, modal.startFaces, amount, 0);
+        em.polyMesh = working;
+        em.selFaces = res.newFaceIds;
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: 'inset',
+          axis: 'all',
+          valueLabel: `${(amount * 100).toFixed(0)}%`,
+          subLabel: 'Insérer Face / Inset (I)',
+          hint: 'Souris : Épaisseur · Clic / Entrée : Valider · Échap : Annuler',
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+        return;
+      }
+
+      if (modal.tool === 'bevel') {
+        const dragPx = Math.hypot(clientX - modal.startClientX, clientY - modal.startClientY);
+        const width = THREE.MathUtils.clamp((0.06 + dragPx * 0.0022) * precision, 0.008, 1.5);
+        modal.bevelWidth = width;
+        const working = cloneMeshForEditSnapshot(modal.startMesh);
+        const res = bevelEdges(working, modal.bevelEdgeKeys, width, modal.bevelSegments);
+        em.polyMesh = working;
+        if (em.selectionMode === 'face') {
+          em.selFaces = res.newFaceIds;
+        }
+        commitPolyMeshToGeometry(true, false);
+        setEditModalHud({
+          tool: 'bevel',
+          axis: 'all',
+          valueLabel: `Largeur ${width.toFixed(3)}`,
+          subLabel: 'Biseau / Bevel (Ctrl+B)',
+          hint: 'Molette / +/- : Segments · Clic / Entrée : Valider · Échap : Annuler',
+          bevelSegments: modal.bevelSegments,
+          guideLine: { x1: modal.screenCenter.x, y1: modal.screenCenter.y, x2: mx, y2: my },
+        });
+      }
+    },
+    [commitPolyMeshToGeometry]
+  );
+
+  const startEditModalTool = useCallback(
+    (tool: EditModalToolKind, opts?: { individual?: boolean }) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      const activeCam = eng.activeEditorCamera || eng.editorCamera;
+      if (!em.active || !em.polyMesh || !em.targetMesh || !eng.renderer || !activeCam) return;
+
+      if (em.modal) {
+        if (em.modal.tool === tool) return;
+        cancelEditModal();
+      }
+      setEditPopupMenu(null);
+
+      const undoSnap = captureUndoSnapshot({
+        label: `Édition (${tool})`,
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+
+      const rect = eng.renderer.domElement.getBoundingClientRect();
+      const pointerX = eng.lastPointerPos ? eng.lastPointerPos.x : rect.left + rect.width * 0.5;
+      const pointerY = eng.lastPointerPos ? eng.lastPointerPos.y : rect.top + rect.height * 0.5;
+
+      const computePivot = (vertIds: Set<number>) => {
+        const localPivot = new THREE.Vector3();
+        let cnt = 0;
+        for (const vid of vertIds) {
+          const v = em.polyMesh!.vertices.get(vid);
+          if (v) {
+            localPivot.add(v.pos);
+            cnt++;
+          }
+        }
+        if (cnt > 0) localPivot.divideScalar(cnt);
+        em.targetMesh!.updateMatrixWorld(true);
+        const worldPivot = localPivot.clone().applyMatrix4(em.targetMesh!.matrixWorld);
+        const proj = worldPivot.clone().project(activeCam);
+        const centerX = (proj.x * 0.5 + 0.5) * rect.width;
+        const centerY = (-proj.y * 0.5 + 0.5) * rect.height;
+        const startDist = Math.hypot(pointerX - rect.left - centerX, pointerY - rect.top - centerY);
+        return { localPivot, worldPivot, screenCenter: { x: centerX, y: centerY }, startDist };
+      };
+
+      if (tool === 'box_select') {
+        eng.transformControls?.detach();
+        if (eng.orbitControls) eng.orbitControls.enabled = false;
+        eng.renderer.domElement.style.cursor = 'crosshair';
+        em.modal = {
+          tool: 'box_select',
+          axis: 'all',
+          startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          startVerts: new Set(em.selVerts),
+          startEdges: new Set(em.selEdges),
+          startFaces: new Set(em.selFaces),
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: new THREE.Vector3(),
+          localPivot: new THREE.Vector3(),
+          screenCenter: { x: rect.width * 0.5, y: rect.height * 0.5 },
+          startDist: 0,
+          moveVerts: new Set(),
+          startVertPositions: new Map(),
+          extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          bevelEdgeKeys: new Set(),
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool('box_select');
+        setEditModalHud({
+          tool: 'box_select',
+          axis: 'all',
+          valueLabel: 'Glisser pour tracer',
+          subLabel: 'Boîte de Sélection (B)',
+          hint: 'Glisser-déposer · Shift = Ajouter · Échap : Annuler',
+        });
+        return;
+      }
+
+      if (tool === 'loop_cut') {
+        eng.transformControls?.detach();
+        if (eng.orbitControls) eng.orbitControls.enabled = false;
+        eng.renderer.domElement.style.cursor = 'crosshair';
+        em.modal = {
+          tool: 'loop_cut',
+          axis: 'all',
+          startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          startVerts: new Set(em.selVerts),
+          startEdges: new Set(em.selEdges),
+          startFaces: new Set(em.selFaces),
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: new THREE.Vector3(),
+          localPivot: new THREE.Vector3(),
+          screenCenter: { x: rect.width * 0.5, y: rect.height * 0.5 },
+          startDist: 0,
+          moveVerts: new Set(),
+          startVertPositions: new Map(),
+          extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          loopCutPhase: 'hover',
+          bevelEdgeKeys: new Set(),
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool('loop_cut');
+        updateEditModalTool(pointerX, pointerY, false);
+        return;
+      }
+
+      if (tool === 'knife') {
+        eng.transformControls?.detach();
+        eng.renderer.domElement.style.cursor = 'crosshair';
+        em.modal = {
+          tool: 'knife',
+          axis: 'all',
+          startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          startVerts: new Set(em.selVerts),
+          startEdges: new Set(em.selEdges),
+          startFaces: new Set(em.selFaces),
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: new THREE.Vector3(),
+          localPivot: new THREE.Vector3(),
+          screenCenter: { x: rect.width * 0.5, y: rect.height * 0.5 },
+          startDist: 0,
+          moveVerts: new Set(),
+          startVertPositions: new Map(),
+          extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          bevelEdgeKeys: new Set(),
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool('knife');
+        updateEditModalTool(pointerX, pointerY, false);
+        return;
+      }
+
+      if (tool === 'extrude' || tool === 'extrude_individual') {
+        const startMesh = cloneMeshForEditSnapshot(em.polyMesh);
+        const startVerts = new Set(em.selVerts);
+        const startEdges = new Set(em.selEdges);
+        const startFaces = new Set(em.selFaces);
+
+        let moveVerts = new Set<number>();
+        let avgNormal = new THREE.Vector3(0, 1, 0);
+        let indivGroups: Array<{ vertIds: number[]; normal: THREE.Vector3 }> | undefined;
+        const actualTool: EditModalToolKind = opts?.individual ? 'extrude_individual' : tool;
+
+        if (em.selectionMode === 'face' || em.selFaces.size > 0) {
+          if (em.selFaces.size === 0) {
+            logConsole('Sélectionnez au moins une face à extruder.', 'warn');
+            return;
+          }
+          if (actualTool === 'extrude_individual') {
+            const res = extrudeFacesIndividual(em.polyMesh, em.selFaces);
+            em.selFaces = res.newFaceIds;
+            indivGroups = res.groups;
+            for (const g of res.groups) g.vertIds.forEach((vid) => moveVerts.add(vid));
+            if (res.groups.length > 0) avgNormal.copy(res.groups[0].normal);
+          } else {
+            const res = extrudeFacesRegion(em.polyMesh, em.selFaces);
+            em.selFaces = res.newFaceIds;
+            moveVerts = res.newVertIds;
+            avgNormal.copy(res.avgNormal);
+          }
+        } else if (em.selectionMode === 'edge') {
+          if (em.selEdges.size === 0) {
+            logConsole('Sélectionnez au moins une arête à extruder.', 'warn');
+            return;
+          }
+          const res = extrudeEdges(em.polyMesh, em.selEdges);
+          em.selEdges = res.newEdgeKeys;
+          moveVerts = res.newVertIds;
+          avgNormal.copy(res.avgNormal);
+        } else {
+          if (em.selVerts.size === 0) {
+            logConsole('Sélectionnez au moins un sommet à extruder.', 'warn');
+            return;
+          }
+          const res = extrudeVertices(em.polyMesh, em.selVerts);
+          em.selVerts = res.newVertIds;
+          moveVerts = res.newVertIds;
+        }
+
+        if (moveVerts.size === 0) return;
+
+        const startVertPositions = new Map<number, THREE.Vector3>();
+        for (const vid of moveVerts) {
+          const v = em.polyMesh.vertices.get(vid);
+          if (v) startVertPositions.set(vid, v.pos.clone());
+        }
+        const piv = computePivot(moveVerts);
+
+        eng.transformControls?.detach();
+        if (eng.orbitControls) eng.orbitControls.enabled = false;
+        commitPolyMeshToGeometry(true, false);
+
+        em.modal = {
+          tool: actualTool,
+          axis: 'all',
+          startMesh,
+          startVerts,
+          startEdges,
+          startFaces,
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: piv.worldPivot,
+          localPivot: piv.localPivot,
+          screenCenter: piv.screenCenter,
+          startDist: piv.startDist,
+          moveVerts,
+          startVertPositions,
+          extrudeNormalLocal: avgNormal,
+          extrudeIndividualGroups: indivGroups,
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          bevelEdgeKeys: new Set(),
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool(actualTool);
+        updateEditModalTool(pointerX, pointerY, false);
+        return;
+      }
+
+      if (tool === 'inset') {
+        const targetFaces = new Set<number>(em.selFaces);
+        if (targetFaces.size === 0 && em.selectionMode !== 'face') {
+          const selV = getSelectedVertexIds(
+            em.polyMesh,
+            em.selectionMode,
+            em.selVerts,
+            em.selEdges,
+            em.selFaces
+          );
+          for (const f of em.polyMesh.faces.values()) {
+            if (f.vertIds.every((v) => selV.has(v))) targetFaces.add(f.id);
+          }
+        }
+        if (targetFaces.size === 0) {
+          logConsole('Sélectionnez au moins une face pour Insérer (I).', 'warn');
+          return;
+        }
+        const vertIds = new Set<number>();
+        for (const fid of targetFaces) {
+          em.polyMesh.faces.get(fid)?.vertIds.forEach((v) => vertIds.add(v));
+        }
+        const piv = computePivot(vertIds);
+        eng.transformControls?.detach();
+        if (eng.orbitControls) eng.orbitControls.enabled = false;
+
+        em.modal = {
+          tool: 'inset',
+          axis: 'all',
+          startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          startVerts: new Set(em.selVerts),
+          startEdges: new Set(em.selEdges),
+          startFaces: targetFaces,
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: piv.worldPivot,
+          localPivot: piv.localPivot,
+          screenCenter: piv.screenCenter,
+          startDist: piv.startDist,
+          moveVerts: new Set(),
+          startVertPositions: new Map(),
+          extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          bevelEdgeKeys: new Set(),
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool('inset');
+        updateEditModalTool(pointerX, pointerY, false);
+        return;
+      }
+
+      if (tool === 'bevel') {
+        const edgeMap = buildEdgeMap(em.polyMesh);
+        const bevelEdgeKeys = new Set<string>();
+        if (em.selectionMode === 'edge') {
+          for (const k of em.selEdges) if (edgeMap.has(k)) bevelEdgeKeys.add(k);
+        } else if (em.selectionMode === 'face') {
+          for (const fid of em.selFaces) {
+            const f = em.polyMesh.faces.get(fid);
+            if (!f) continue;
+            for (let i = 0; i < f.vertIds.length; i++) {
+              bevelEdgeKeys.add(edgeKey(f.vertIds[i], f.vertIds[(i + 1) % f.vertIds.length]));
+            }
+          }
+        } else {
+          for (const [k, e] of edgeMap) {
+            if (em.selVerts.has(e.a) && em.selVerts.has(e.b)) bevelEdgeKeys.add(k);
+          }
+        }
+        if (bevelEdgeKeys.size === 0) {
+          logConsole('Sélectionnez des arêtes ou faces à biseauter (Ctrl+B).', 'warn');
+          return;
+        }
+        const vertIds = getSelectedVertexIds(
+          em.polyMesh,
+          em.selectionMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces
+        );
+        const piv = computePivot(vertIds);
+        eng.transformControls?.detach();
+        if (eng.orbitControls) eng.orbitControls.enabled = false;
+
+        em.modal = {
+          tool: 'bevel',
+          axis: 'all',
+          startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          startVerts: new Set(em.selVerts),
+          startEdges: new Set(em.selEdges),
+          startFaces: new Set(em.selFaces),
+          startClientX: pointerX,
+          startClientY: pointerY,
+          lastClientX: pointerX,
+          lastClientY: pointerY,
+          worldPivot: piv.worldPivot,
+          localPivot: piv.localPivot,
+          screenCenter: piv.screenCenter,
+          startDist: piv.startDist,
+          moveVerts: new Set(),
+          startVertPositions: new Map(),
+          extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+          loopCutCuts: 1,
+          loopCutSlideT: 0.5,
+          loopCutHover: null,
+          bevelEdgeKeys,
+          bevelSegments: 1,
+          bevelWidth: 0.06,
+          knifePoints: [],
+          boxDragging: false,
+          boxStartX: 0,
+          boxStartY: 0,
+          undoSnap,
+          lastDeltaLocal: new THREE.Vector3(),
+          lastAngleDeg: 0,
+          lastRotateAxis: 'view',
+          lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+          lastScaleVec: new THREE.Vector3(1, 1, 1),
+          lastExtrudeDist: 0,
+          lastInsetThickness: 0.18,
+        };
+        setEditModalTool('bevel');
+        updateEditModalTool(pointerX, pointerY, false);
+        return;
+      }
+
+      // Grab / Rotate / Scale
+      const moveVerts = getSelectedVertexIds(
+        em.polyMesh,
+        em.selectionMode,
+        em.selVerts,
+        em.selEdges,
+        em.selFaces
+      );
+      if (moveVerts.size === 0) {
+        logConsole('Sélectionnez d\'abord des sommets, arêtes ou faces (A pour tout).', 'warn');
+        return;
+      }
+      const startVertPositions = new Map<number, THREE.Vector3>();
+      for (const vid of moveVerts) {
+        const v = em.polyMesh.vertices.get(vid);
+        if (v) startVertPositions.set(vid, v.pos.clone());
+      }
+      const piv = computePivot(moveVerts);
+
+      eng.transformControls?.detach();
+      if (eng.orbitControls) eng.orbitControls.enabled = false;
+      eng.renderer.domElement.style.cursor =
+        tool === 'scale' ? 'nesw-resize' : tool === 'rotate' ? 'alias' : 'move';
+
+      em.modal = {
+        tool,
+        axis: 'all',
+        startMesh: cloneMeshForEditSnapshot(em.polyMesh),
+        startVerts: new Set(em.selVerts),
+        startEdges: new Set(em.selEdges),
+        startFaces: new Set(em.selFaces),
+        startClientX: pointerX,
+        startClientY: pointerY,
+        lastClientX: pointerX,
+        lastClientY: pointerY,
+        worldPivot: piv.worldPivot,
+        localPivot: piv.localPivot,
+        screenCenter: piv.screenCenter,
+        startDist: piv.startDist,
+        moveVerts,
+        startVertPositions,
+        extrudeNormalLocal: new THREE.Vector3(0, 1, 0),
+        loopCutCuts: 1,
+        loopCutSlideT: 0.5,
+        loopCutHover: null,
+        bevelEdgeKeys: new Set(),
+        bevelSegments: 1,
+        bevelWidth: 0.06,
+        knifePoints: [],
+        boxDragging: false,
+        boxStartX: 0,
+        boxStartY: 0,
+        undoSnap,
+        lastDeltaLocal: new THREE.Vector3(),
+        lastAngleDeg: 0,
+        lastRotateAxis: 'view',
+        lastRotateLocalAxis: new THREE.Vector3(0, 0, 1),
+        lastScaleVec: new THREE.Vector3(1, 1, 1),
+        lastExtrudeDist: 0,
+        lastInsetThickness: 0.18,
+      };
+      setEditModalTool(tool);
+      updateEditModalTool(pointerX, pointerY, false);
+    },
+    [cancelEditModal, commitPolyMeshToGeometry, logConsole, updateEditModalTool]
+  );
+
+  const handleEditAdjustModalCount = useCallback(
+    (delta: number) => {
+      const em = engineRef.current.editMode;
+      if (!em.active || !em.modal) return;
+      if (em.modal.tool === 'loop_cut') {
+        em.modal.loopCutCuts = THREE.MathUtils.clamp(em.modal.loopCutCuts + delta, 1, 12);
+        updateEditModalTool(em.modal.lastClientX, em.modal.lastClientY, false);
+      } else if (em.modal.tool === 'bevel') {
+        em.modal.bevelSegments = THREE.MathUtils.clamp(em.modal.bevelSegments + delta, 1, 6);
+        updateEditModalTool(em.modal.lastClientX, em.modal.lastClientY, false);
+      }
+    },
+    [updateEditModalTool]
+  );
+
+  const handleEditSelectAll = useCallback(() => {
+    const em = engineRef.current.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const mesh = em.polyMesh;
+    const hasHidden = (mesh.hiddenFaces?.size ?? 0) > 0 || (mesh.hiddenVerts?.size ?? 0) > 0;
+    const visibleFaces = Array.from(mesh.faces.values()).filter((f) => !isPolyFaceHidden(mesh, f));
+    const visibleVertSet = new Set<number>();
+    const vertHasFace = new Set<number>();
+    for (const f of mesh.faces.values()) {
+      for (const v of f.vertIds) vertHasFace.add(v);
+      if (!isPolyFaceHidden(mesh, f)) {
+        for (const v of f.vertIds) visibleVertSet.add(v);
+      }
+    }
+    for (const v of mesh.vertices.values()) {
+      if (!vertHasFace.has(v.id) && !mesh.hiddenVerts?.has(v.id)) {
+        visibleVertSet.add(v.id);
+      }
+    }
+
+    if (em.selectionMode === 'vertex') {
+      const allSel = em.selVerts.size === visibleVertSet.size && visibleVertSet.size > 0;
+      em.selVerts.clear();
+      if (!allSel) for (const vid of visibleVertSet) em.selVerts.add(vid);
+    } else if (em.selectionMode === 'edge') {
+      const edgeMap = buildEdgeMap(mesh);
+      const visibleEdgeKeys: string[] = [];
+      for (const [k, e] of edgeMap) {
+        if (hasHidden) {
+          if (mesh.hiddenVerts?.has(e.a) || mesh.hiddenVerts?.has(e.b)) continue;
+          if (
+            e.faces.length > 0 &&
+            e.faces.every((fr) => {
+              const f = mesh.faces.get(fr.faceId);
+              return !f || isPolyFaceHidden(mesh, f);
+            })
+          ) {
+            continue;
+          }
+        }
+        visibleEdgeKeys.push(k);
+      }
+      const allSel = em.selEdges.size === visibleEdgeKeys.length && visibleEdgeKeys.length > 0;
+      em.selEdges.clear();
+      if (!allSel) for (const k of visibleEdgeKeys) em.selEdges.add(k);
+    } else {
+      const allSel = em.selFaces.size === visibleFaces.length && visibleFaces.length > 0;
+      em.selFaces.clear();
+      if (!allSel) for (const f of visibleFaces) em.selFaces.add(f.id);
+    }
+    syncEditStatsAndPivot(true);
+  }, [syncEditStatsAndPivot]);
+
+  const handleEditDeselectAll = useCallback(() => {
+    const em = engineRef.current.editMode;
+    if (!em.active) return;
+    em.selVerts.clear();
+    em.selEdges.clear();
+    em.selFaces.clear();
+    em.activeVertId = null;
+    syncEditStatsAndPivot(true);
+  }, [syncEditStatsAndPivot]);
+
+  const handleEditHide = useCallback(
+    (hideUnselected: boolean) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh) return;
+      const mesh = em.polyMesh;
+      if (!mesh.hiddenFaces) mesh.hiddenFaces = new Set();
+      if (!mesh.hiddenVerts) mesh.hiddenVerts = new Set();
+
+      const snap = captureUndoSnapshot({
+        label: hideUnselected ? 'Masquer non-sélectionnés (Shift+H)' : 'Masquer sélection (H)',
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(mesh),
+      });
+
+      if (em.selectionMode === 'face') {
+        if (hideUnselected) {
+          for (const fid of mesh.faces.keys()) {
+            if (!em.selFaces.has(fid)) mesh.hiddenFaces.add(fid);
+          }
+        } else {
+          if (em.selFaces.size === 0) return;
+          for (const fid of em.selFaces) mesh.hiddenFaces.add(fid);
+          em.selFaces.clear();
+          em.selEdges.clear();
+          em.selVerts.clear();
+        }
+      } else {
+        const selVerts = getSelectedVertexIds(
+          mesh,
+          em.selectionMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces
+        );
+        if (hideUnselected) {
+          for (const vid of mesh.vertices.keys()) {
+            if (!selVerts.has(vid)) mesh.hiddenVerts.add(vid);
+          }
+        } else {
+          if (selVerts.size === 0) return;
+          for (const vid of selVerts) mesh.hiddenVerts.add(vid);
+          em.selVerts.clear();
+          em.selEdges.clear();
+          em.selFaces.clear();
+          em.activeVertId = null;
+        }
+      }
+
+      commitPolyMeshToGeometry(false, true);
+      pushUndoSnapshot(snap);
+      logConsole(
+        hideUnselected
+          ? 'Éléments non sélectionnés masqués (Alt+H pour afficher)'
+          : 'Sélection masquée (Alt+H pour afficher)',
+        'info'
+      );
+    },
+    [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot]
+  );
+
+  const handleEditUnhideAll = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const mesh = em.polyMesh;
+    const hiddenFaces = Array.from(mesh.hiddenFaces ?? []);
+    const hiddenVerts = Array.from(mesh.hiddenVerts ?? []);
+    if (hiddenFaces.length === 0 && hiddenVerts.length === 0) return;
+
+    const snap = captureUndoSnapshot({
+      label: 'Réafficher géométrie (Alt+H)',
+      gameObjects: eng.gameObjects,
+      nextId: eng.nextId,
+      selectedIds: eng.selectedIds,
+      selectedId: eng.selectedId,
+      includeMeshGeometry: true,
+      editModePolyMesh: cloneMeshForEditSnapshot(mesh),
+    });
+
+    mesh.hiddenFaces?.clear();
+    mesh.hiddenVerts?.clear();
+
+    // Select newly revealed elements just like Blender
+    if (em.selectionMode === 'face') {
+      em.selFaces = new Set(hiddenFaces);
+      if (hiddenFaces.length === 0 && hiddenVerts.length > 0) {
+        const vSet = new Set(hiddenVerts);
+        for (const f of mesh.faces.values()) {
+          if (f.vertIds.some((v) => vSet.has(v))) em.selFaces.add(f.id);
+        }
+      }
+    } else if (em.selectionMode === 'vertex') {
+      em.selVerts = new Set(hiddenVerts);
+      for (const fid of hiddenFaces) {
+        const f = mesh.faces.get(fid);
+        if (f) f.vertIds.forEach((v) => em.selVerts.add(v));
+      }
+    } else {
+      const vSet = new Set(hiddenVerts);
+      for (const fid of hiddenFaces) {
+        const f = mesh.faces.get(fid);
+        if (f) f.vertIds.forEach((v) => vSet.add(v));
+      }
+      const edgeMap = buildEdgeMap(mesh);
+      em.selEdges.clear();
+      for (const [ek, e] of edgeMap) {
+        if (vSet.has(e.a) && vSet.has(e.b)) em.selEdges.add(ek);
+      }
+    }
+
+    commitPolyMeshToGeometry(false, true);
+    pushUndoSnapshot(snap);
+    logConsole('Éléments cachés réaffichés et sélectionnés', 'ok');
+  }, [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot]);
+
+  const handleEditDelete = useCallback(
+    (mode: EditDeleteMode) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh) return;
+      setEditPopupMenu(null);
+      const snap = captureUndoSnapshot({
+        label: `Supprimer (${mode})`,
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+      deleteOrDissolveSelection(
+        em.polyMesh,
+        mode,
+        getSelectedVertexIds(em.polyMesh, em.selectionMode, em.selVerts, em.selEdges, em.selFaces),
+        em.selEdges,
+        em.selFaces
+      );
+      em.selVerts.clear();
+      em.selEdges.clear();
+      em.selFaces.clear();
+      em.activeVertId = null;
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      refreshAllColliderVisualizers();
+    },
+    [commitPolyMeshToGeometry, pushUndoSnapshot, refreshAllColliderVisualizers]
+  );
+
+  const handleEditMerge = useCallback(
+    (mode: EditMergeMode) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh) return;
+      setEditPopupMenu(null);
+      const targetVerts =
+        mode === 'distance'
+          ? new Set(em.polyMesh.vertices.keys())
+          : getSelectedVertexIds(
+              em.polyMesh,
+              em.selectionMode,
+              em.selVerts,
+              em.selEdges,
+              em.selFaces
+            );
+      if (targetVerts.size < 2) {
+        logConsole('Sélectionnez au moins 2 sommets à fusionner.', 'warn');
+        return;
+      }
+      const snap = captureUndoSnapshot({
+        label: 'Fusionner Sommets (M)',
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+
+      if (mode === 'distance') {
+        const record: LastEditOperatorRecord = {
+          id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'merge_distance',
+          label: 'Merge by Distance',
+          preMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          preSelVerts: new Set(em.selVerts),
+          preSelEdges: new Set(em.selEdges),
+          preSelFaces: new Set(em.selFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          params: { threshold: 0.01 },
+        };
+        executeEditOperatorRecord(record);
+        pushUndoSnapshot(snap);
+        logConsole('Fusion par distance appliquée (ajustable dans le panneau Opérateur)', 'ok');
+        return;
+      }
+
+      const res = mergeVertices(em.polyMesh, targetVerts, mode, em.activeVertId, 0.01);
+      pruneEditSelectionSets();
+      if (res.mergedVertId !== null && em.selectionMode === 'vertex') {
+        em.selVerts = new Set([res.mergedVertId]);
+        em.activeVertId = res.mergedVertId;
+      }
+      em.lastOperator = null;
+      setEditLastOperator(null);
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      refreshAllColliderVisualizers();
+      logConsole(`Fusion : ${res.removedCount} sommet(s) fusionné(s)`, 'ok');
+    },
+    [commitPolyMeshToGeometry, executeEditOperatorRecord, logConsole, pruneEditSelectionSets, pushUndoSnapshot, refreshAllColliderVisualizers]
+  );
+
+  const handleEditSubdivide = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const snap = captureUndoSnapshot({
+      label: 'Subdiviser Maillage',
+      gameObjects: eng.gameObjects,
+      nextId: eng.nextId,
+      selectedIds: eng.selectedIds,
+      selectedId: eng.selectedId,
+      includeMeshGeometry: true,
+      editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+    });
+    const record: LastEditOperatorRecord = {
+      id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'subdivide',
+      label: 'Subdivide',
+      preMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      preSelVerts: new Set(em.selVerts),
+      preSelEdges: new Set(em.selEdges),
+      preSelFaces: new Set(em.selFaces),
+      preSelectionMode: em.selectionMode,
+      preActiveVertId: em.activeVertId,
+      params: { cuts: 1, smooth: 0 },
+    };
+    executeEditOperatorRecord(record);
+    pushUndoSnapshot(snap);
+  }, [executeEditOperatorRecord, pushUndoSnapshot]);
+
+  const handleEditFill = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const snap = captureUndoSnapshot({
+      label: 'Remplir / Créer Face (F)',
+      gameObjects: eng.gameObjects,
+      nextId: eng.nextId,
+      selectedIds: eng.selectedIds,
+      selectedId: eng.selectedId,
+      includeMeshGeometry: true,
+      editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+    });
+    const res = fillSelection(em.polyMesh, em.selectionMode, em.selVerts, em.selEdges);
+    if (res.createdFaceId !== null) {
+      if (em.selectionMode === 'face') em.selFaces.add(res.createdFaceId);
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      refreshAllColliderVisualizers();
+      logConsole('Face créée (F)', 'ok');
+    } else if (res.createdEdgeKey !== null) {
+      if (em.selectionMode === 'edge') em.selEdges.add(res.createdEdgeKey);
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      logConsole('Arête créée (F)', 'ok');
+    } else {
+      logConsole('Sélectionnez au moins 2 sommets ou 2 arêtes pour Remplir (F).', 'warn');
+    }
+  }, [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot, refreshAllColliderVisualizers]);
+
+  const handleEditBridge = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const snap = captureUndoSnapshot({
+      label: 'Pont (Bridge)',
+      gameObjects: eng.gameObjects,
+      nextId: eng.nextId,
+      selectedIds: eng.selectedIds,
+      selectedId: eng.selectedId,
+      includeMeshGeometry: true,
+      editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+    });
+    const res = bridgeSelection(em.polyMesh, em.selectionMode, em.selEdges, em.selFaces);
+    if (res.newFaceIds.size > 0) {
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      refreshAllColliderVisualizers();
+      logConsole(`Pont créé (${res.newFaceIds.size} face(s))`, 'ok');
+    } else {
+      logConsole('Sélectionnez 2 faces ou 2 boucles d’arêtes pour créer un Pont.', 'warn');
+    }
+  }, [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot, refreshAllColliderVisualizers]);
+
+  const handleEditDuplicate = useCallback(() => {
+    const eng = engineRef.current;
+    const em = eng.editMode;
+    if (!em.active || !em.polyMesh) return;
+    const snap = captureUndoSnapshot({
+      label: 'Dupliquer (Shift+D)',
+      gameObjects: eng.gameObjects,
+      nextId: eng.nextId,
+      selectedIds: eng.selectedIds,
+      selectedId: eng.selectedId,
+      includeMeshGeometry: true,
+      editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+    });
+    const res = duplicateSelection(
+      em.polyMesh,
+      em.selectionMode,
+      em.selVerts,
+      em.selEdges,
+      em.selFaces
+    );
+    if (res.newVerts.size === 0) {
+      logConsole('Rien à dupliquer.', 'warn');
+      return;
+    }
+    em.selVerts = res.newVerts;
+    em.selEdges = res.newEdges;
+    em.selFaces = res.newFaces;
+    commitPolyMeshToGeometry(true, false);
+    pushUndoSnapshot(snap);
+    startEditModalTool('grab');
+  }, [commitPolyMeshToGeometry, logConsole, pushUndoSnapshot, startEditModalTool]);
+
+  const handleEditSelectionCenterChange = useCallback(
+    (axis: 'x' | 'y' | 'z', value: number) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh || !editSelectionCenter) return;
+      const selVerts = getSelectedVertexIds(
+        em.polyMesh,
+        em.selectionMode,
+        em.selVerts,
+        em.selEdges,
+        em.selFaces
+      );
+      if (selVerts.size === 0) return;
+
+      const delta = value - editSelectionCenter[axis];
+      if (Math.abs(delta) < 1e-6) return;
+
+      const snap = captureUndoSnapshot({
+        label: `Déplacer sélection (${axis.toUpperCase()})`,
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+      pushUndoSnapshot(snap);
+
+      for (const vid of selVerts) {
+        const v = em.polyMesh.vertices.get(vid);
+        if (v) v.pos[axis] += delta;
+      }
+      commitPolyMeshToGeometry(true, true);
+    },
+    [commitPolyMeshToGeometry, editSelectionCenter, pushUndoSnapshot]
+  );
+
   const applySelectionState = useCallback(
     (nextIds: number[], primaryId: number | null) => {
       const eng = engineRef.current;
@@ -643,10 +3402,20 @@ export default function App() {
           ? validIds[validIds.length - 1]
           : null;
 
+      if (
+        eng.editMode.active &&
+        (validIds.length !== 1 || eng.editMode.goId !== resolvedPrimary)
+      ) {
+        exitEditMode();
+      }
+
       eng.selectedIds = validIds;
       eng.selectedId = resolvedPrimary;
       setSelectedIds(validIds);
       setSelectedId(resolvedPrimary);
+      if (validIds.length > 0) {
+        setSelectedMaterialId(null);
+      }
 
       if (
         eng.editingCollider &&
@@ -668,23 +3437,8 @@ export default function App() {
         if (eng.terrainBrushGroup) eng.terrainBrushGroup.group.visible = false;
       }
 
-      const isEditingSelectedCollider = Boolean(
-        primaryGo && eng.editingCollider && eng.editingCollider.goId === primaryGo.id
-      );
-
-      if (eng.transformControls) {
-        if (
-          primaryGo &&
-          validIds.length === 1 &&
-          !eng.isPlaying &&
-          eng.editorTool !== 'hand' &&
-          eng.sculpt.tool === 'none' &&
-          !isEditingSelectedCollider
-        ) {
-          eng.transformControls.attach(primaryGo.object3D);
-        } else {
-          eng.transformControls.detach();
-        }
+      if (!eng.editMode.active) {
+        syncObjectTransformGizmo();
       }
 
       syncCameraEditorVisibility();
@@ -699,7 +3453,13 @@ export default function App() {
         );
       }
     },
-    [refreshAllColliderVisualizers, syncCameraEditorVisibility, syncTerrainNeighborVisuals]
+    [
+      exitEditMode,
+      refreshAllColliderVisualizers,
+      syncCameraEditorVisibility,
+      syncObjectTransformGizmo,
+      syncTerrainNeighborVisuals,
+    ]
   );
 
   const selectGameObject = useCallback(
@@ -742,6 +3502,320 @@ export default function App() {
     [applySelectionState]
   );
 
+  const hideSelectedObjects = useCallback(() => {
+    const eng = engineRef.current;
+    if (eng.isPlaying || eng.editMode.active || eng.selectedIds.length === 0) return;
+    const targets = eng.selectedIds
+      .map((id) => eng.gameObjects.find((g) => g.id === id))
+      .filter((g): g is GameObjectData => Boolean(g));
+    if (targets.length === 0) return;
+
+    recordUndoBefore('Masquer la sélection (H)');
+    for (const go of targets) {
+      go.active = false;
+      go.object3D.visible = false;
+    }
+    applySelectionState([], null);
+    syncCameraEditorVisibility();
+    refreshAllColliderVisualizers();
+    syncReactObjects();
+    logConsole(`${targets.length} objet(s) masqué(s) (Alt+H pour tout réafficher)`, 'info');
+  }, [
+    applySelectionState,
+    logConsole,
+    recordUndoBefore,
+    refreshAllColliderVisualizers,
+    syncCameraEditorVisibility,
+    syncReactObjects,
+  ]);
+
+  const hideUnselectedObjects = useCallback(() => {
+    const eng = engineRef.current;
+    if (eng.isPlaying || eng.editMode.active) return;
+    if (eng.selectedIds.length === 0) {
+      logConsole('Sélectionnez au moins un objet avant Shift+H.', 'warn');
+      return;
+    }
+
+    const keepSet = new Set<number>(eng.selectedIds);
+    // Keep ancestors visible so selected nested children stay visible in Three.js
+    for (const id of eng.selectedIds) {
+      let pid = eng.gameObjects.find((g) => g.id === id)?.parentId ?? null;
+      while (pid) {
+        keepSet.add(pid);
+        pid = eng.gameObjects.find((g) => g.id === pid)?.parentId ?? null;
+      }
+    }
+
+    const toHide = eng.gameObjects.filter((g) => !keepSet.has(g.id) && g.active);
+    if (toHide.length === 0) return;
+
+    recordUndoBefore('Isoler sélection (Shift+H)');
+    for (const go of toHide) {
+      go.active = false;
+      go.object3D.visible = false;
+    }
+    syncCameraEditorVisibility();
+    refreshAllColliderVisualizers();
+    syncObjectTransformGizmo();
+    if (eng.scene) {
+      eng.outlineManager?.syncSelectionLayers(
+        eng.scene,
+        eng.gameObjects,
+        eng.selectedIds,
+        eng.selectedId
+      );
+    }
+    syncReactObjects();
+    logConsole(
+      `${toHide.length} objet(s) non-sélectionné(s) masqué(s) (Alt+H pour tout afficher)`,
+      'info'
+    );
+  }, [
+    logConsole,
+    recordUndoBefore,
+    refreshAllColliderVisualizers,
+    syncCameraEditorVisibility,
+    syncObjectTransformGizmo,
+    syncReactObjects,
+  ]);
+
+  const unhideAllObjects = useCallback(() => {
+    const eng = engineRef.current;
+    if (eng.isPlaying || eng.editMode.active) return;
+    const hiddenGos = eng.gameObjects.filter((g) => !g.active || !g.object3D.visible);
+    if (hiddenGos.length === 0) return;
+
+    recordUndoBefore('Tout afficher (Alt+H)');
+    const revealedIds: number[] = [];
+    for (const go of hiddenGos) {
+      go.active = true;
+      go.object3D.visible = true;
+      revealedIds.push(go.id);
+    }
+    applySelectionState(revealedIds, revealedIds[revealedIds.length - 1]);
+    syncCameraEditorVisibility();
+    refreshAllColliderVisualizers();
+    syncReactObjects();
+    logConsole(`${revealedIds.length} objet(s) réaffiché(s)`, 'ok');
+  }, [
+    applySelectionState,
+    logConsole,
+    recordUndoBefore,
+    refreshAllColliderVisualizers,
+    syncCameraEditorVisibility,
+    syncReactObjects,
+  ]);
+
+  const applyTransformToSelected = useCallback(
+    (kind: 'scale' | 'rotation' | 'location' | 'all') => {
+      const eng = engineRef.current;
+      if (eng.isPlaying || eng.editMode.active || eng.selectedIds.length === 0) {
+        setObjectApplyMenuOpen(false);
+        return;
+      }
+
+      const targets = eng.selectedIds
+        .map((id) => eng.gameObjects.find((g) => g.id === id))
+        .filter((g): g is GameObjectData => Boolean(g));
+      if (targets.length === 0) {
+        setObjectApplyMenuOpen(false);
+        return;
+      }
+
+      const labelMap: Record<'scale' | 'rotation' | 'location' | 'all', string> = {
+        scale: 'Appliquer Échelle (Ctrl+A)',
+        rotation: 'Appliquer Rotation (Ctrl+A)',
+        location: 'Appliquer Position (Ctrl+A)',
+        all: 'Appliquer Toutes Transformations (Ctrl+A)',
+      };
+      recordUndoBefore(labelMap[kind], { includeMeshGeometry: true });
+
+      const flipWinding = (geom: THREE.BufferGeometry) => {
+        if (geom.index) {
+          const idx = geom.index;
+          for (let i = 0; i + 2 < idx.count; i += 3) {
+            const b = idx.getX(i + 1);
+            const c = idx.getX(i + 2);
+            idx.setX(i + 1, c);
+            idx.setX(i + 2, b);
+          }
+          idx.needsUpdate = true;
+        } else {
+          for (const attr of Object.values(geom.attributes)) {
+            if (!attr) continue;
+            const itemSize = attr.itemSize;
+            const arr = attr.array as Float32Array;
+            for (let i = 0; i + 2 < attr.count; i += 3) {
+              const i1 = (i + 1) * itemSize;
+              const i2 = (i + 2) * itemSize;
+              for (let k = 0; k < itemSize; k++) {
+                const tmp = arr[i1 + k];
+                arr[i1 + k] = arr[i2 + k];
+                arr[i2 + k] = tmp;
+              }
+            }
+            attr.needsUpdate = true;
+          }
+        }
+      };
+
+      let appliedCount = 0;
+
+      for (const go of targets) {
+        const obj = go.object3D;
+        let changed = false;
+
+        if (kind === 'scale' || kind === 'all') {
+          const sx = obj.scale.x;
+          const sy = obj.scale.y;
+          const sz = obj.scale.z;
+          if (Math.abs(sx - 1) > 1e-5 || Math.abs(sy - 1) > 1e-5 || Math.abs(sz - 1) > 1e-5) {
+            changed = true;
+            if (obj instanceof THREE.Mesh && !obj.userData.editorOnly && obj.geometry) {
+              obj.geometry.scale(sx, sy, sz);
+              if (sx * sy * sz < 0) flipWinding(obj.geometry);
+              obj.geometry.computeVertexNormals();
+              obj.geometry.computeBoundingBox();
+              obj.geometry.computeBoundingSphere();
+            } else if (go.type === 'model') {
+              const bakeSubtree = (node: THREE.Object3D) => {
+                for (const child of node.children) {
+                  if (child.userData?.editorOnly) continue;
+                  if (child.userData?.gameObjectId) {
+                    child.position.multiply(obj.scale);
+                    child.scale.multiply(obj.scale);
+                    continue;
+                  }
+                  child.position.multiply(obj.scale);
+                  if (child instanceof THREE.Mesh && child.geometry) {
+                    child.geometry.scale(sx, sy, sz);
+                    if (sx * sy * sz < 0) flipWinding(child.geometry);
+                    child.geometry.computeVertexNormals();
+                    child.geometry.computeBoundingBox();
+                    child.geometry.computeBoundingSphere();
+                  }
+                  bakeSubtree(child);
+                }
+              };
+              bakeSubtree(obj);
+            }
+            for (const child of obj.children) {
+              if (child.userData?.editorOnly) continue;
+              if (go.type !== 'model' || child.userData?.gameObjectId) {
+                child.position.multiply(obj.scale);
+                child.scale.multiply(obj.scale);
+              }
+            }
+            go.components = go.components.map((c) => {
+              if (c.kind !== 'box_collider') return c;
+              return {
+                ...c,
+                center: {
+                  x: Number((c.center.x * sx).toFixed(4)),
+                  y: Number((c.center.y * sy).toFixed(4)),
+                  z: Number((c.center.z * sz).toFixed(4)),
+                },
+                size: {
+                  x: Math.max(0.05, Number((c.size.x * Math.abs(sx)).toFixed(4))),
+                  y: Math.max(0.05, Number((c.size.y * Math.abs(sy)).toFixed(4))),
+                  z: Math.max(0.05, Number((c.size.z * Math.abs(sz)).toFixed(4))),
+                },
+              };
+            });
+            obj.scale.set(1, 1, 1);
+          }
+        }
+
+        if (kind === 'rotation' || kind === 'all') {
+          const q = obj.quaternion.clone();
+          if (Math.abs(q.w - 1) > 1e-5) {
+            changed = true;
+            if (obj instanceof THREE.Mesh && !obj.userData.editorOnly && obj.geometry) {
+              obj.geometry.applyQuaternion(q);
+              obj.geometry.computeVertexNormals();
+              obj.geometry.computeBoundingBox();
+              obj.geometry.computeBoundingSphere();
+            } else if (go.type === 'model') {
+              const rotSubtree = (node: THREE.Object3D) => {
+                for (const child of node.children) {
+                  if (child.userData?.editorOnly) continue;
+                  child.position.applyQuaternion(q);
+                  child.quaternion.premultiply(q);
+                  if (!child.userData?.gameObjectId) {
+                    rotSubtree(child);
+                  }
+                }
+              };
+              rotSubtree(obj);
+            }
+            if (go.type !== 'model') {
+              for (const child of obj.children) {
+                if (child.userData?.editorOnly) continue;
+                child.position.applyQuaternion(q);
+                child.quaternion.premultiply(q);
+              }
+            }
+            obj.rotation.set(0, 0, 0);
+          }
+        }
+
+        if (kind === 'location' || kind === 'all') {
+          const pos = obj.position.clone();
+          if (pos.lengthSq() > 1e-8) {
+            changed = true;
+            const invRS = new THREE.Matrix4()
+              .compose(new THREE.Vector3(), obj.quaternion, obj.scale)
+              .invert();
+            const localOffset = pos.clone().applyMatrix4(invRS);
+            if (obj instanceof THREE.Mesh && !obj.userData.editorOnly && obj.geometry) {
+              obj.geometry.translate(localOffset.x, localOffset.y, localOffset.z);
+              obj.geometry.computeBoundingBox();
+              obj.geometry.computeBoundingSphere();
+            }
+            for (const child of obj.children) {
+              if (child.userData?.editorOnly) continue;
+              child.position.add(localOffset);
+            }
+            go.components = go.components.map((c) => {
+              if (c.kind !== 'box_collider') return c;
+              return {
+                ...c,
+                center: {
+                  x: Number((c.center.x + localOffset.x).toFixed(4)),
+                  y: Number((c.center.y + localOffset.y).toFixed(4)),
+                  z: Number((c.center.z + localOffset.z).toFixed(4)),
+                },
+              };
+            });
+            obj.position.set(0, 0, 0);
+          }
+        }
+
+        if (changed) appliedCount++;
+      }
+
+      setObjectApplyMenuOpen(false);
+      refreshAllColliderVisualizers();
+      syncObjectTransformGizmo();
+      syncReactObjects();
+      setTransformRevision((r) => r + 1);
+      logConsole(
+        appliedCount > 0
+          ? `${labelMap[kind]} appliqué sur ${appliedCount} objet(s)`
+          : 'Transformation déjà identitaire (1, 1, 1)',
+        appliedCount > 0 ? 'ok' : 'info'
+      );
+    },
+    [
+      logConsole,
+      recordUndoBefore,
+      refreshAllColliderVisualizers,
+      syncObjectTransformGizmo,
+      syncReactObjects,
+    ]
+  );
+
   const registerGameObject = useCallback(
     (params: {
       name: string;
@@ -761,7 +3835,12 @@ export default function App() {
         const parentGo = eng.gameObjects.find((g) => g.id === params.parentId);
         if (parentGo) {
           if (params.object3D.parent !== parentGo.object3D) {
-            parentGo.object3D.add(params.object3D);
+            if (params.object3D.parent) {
+              parentGo.object3D.updateMatrixWorld(true);
+              parentGo.object3D.attach(params.object3D);
+            } else {
+              parentGo.object3D.add(params.object3D);
+            }
           }
           setExpandedHierarchyIds((prev) => ({ ...prev, [params.parentId!]: true }));
         } else {
@@ -790,6 +3869,215 @@ export default function App() {
       return go;
     },
     [selectGameObject, syncReactObjects]
+  );
+
+  const handleEditAction = useCallback(
+    (action: string) => {
+      const eng = engineRef.current;
+      const em = eng.editMode;
+      if (!em.active || !em.polyMesh || !em.targetMesh) return;
+
+      if (action === 'select_linked') {
+        const res = selectLinked(
+          em.polyMesh,
+          em.selectionMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces
+        );
+        em.selVerts = res.verts;
+        em.selEdges = res.edges;
+        em.selFaces = res.faces;
+        syncEditStatsAndPivot(true);
+        return;
+      }
+
+      if (action === 'invert_sel') {
+        if (em.selectionMode === 'vertex') {
+          const next = new Set<number>();
+          for (const vid of em.polyMesh.vertices.keys()) {
+            if (!em.selVerts.has(vid)) next.add(vid);
+          }
+          em.selVerts = next;
+        } else if (em.selectionMode === 'edge') {
+          const edgeMap = buildEdgeMap(em.polyMesh);
+          const next = new Set<string>();
+          for (const k of edgeMap.keys()) {
+            if (!em.selEdges.has(k)) next.add(k);
+          }
+          em.selEdges = next;
+        } else {
+          const next = new Set<number>();
+          for (const fid of em.polyMesh.faces.keys()) {
+            if (!em.selFaces.has(fid)) next.add(fid);
+          }
+          em.selFaces = next;
+        }
+        syncEditStatsAndPivot(true);
+        return;
+      }
+
+      if (action === 'grow_sel' || action === 'shrink_sel') {
+        const res = growOrShrinkSelection(
+          em.polyMesh,
+          em.selectionMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces,
+          action === 'grow_sel'
+        );
+        em.selVerts = res.verts;
+        em.selEdges = res.edges;
+        em.selFaces = res.faces;
+        syncEditStatsAndPivot(true);
+        return;
+      }
+
+      if (action === 'separate') {
+        if (em.selFaces.size === 0 || em.selFaces.size >= em.polyMesh.faces.size) {
+          logConsole('Sélectionnez une partie des faces (pas toutes) pour Séparer (P).', 'warn');
+          return;
+        }
+        const sourceGo = eng.gameObjects.find((g) => g.id === em.goId);
+        if (!sourceGo) return;
+        const snap = captureUndoSnapshot({
+          label: 'Séparer Faces (P)',
+          gameObjects: eng.gameObjects,
+          nextId: eng.nextId,
+          selectedIds: eng.selectedIds,
+          selectedId: eng.selectedId,
+          includeMeshGeometry: true,
+          editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+        });
+        const newPoly = separateSelectedFaces(em.polyMesh, em.selFaces);
+        if (!newPoly) return;
+        em.selFaces.clear();
+        pruneEditSelectionSets();
+        commitPolyMeshToGeometry(true, true);
+
+        const built = buildBufferGeometryFromPolyMesh(newPoly);
+        built.geometry.computeBoundingBox();
+        built.geometry.computeBoundingSphere();
+        const clonedMat = Array.isArray(em.targetMesh.material)
+          ? em.targetMesh.material.map((m) => m.clone())
+          : em.targetMesh.material.clone();
+        const newMesh = new THREE.Mesh(built.geometry, clonedMat);
+        newMesh.castShadow = !eng.isSoftwareGl;
+        newMesh.receiveShadow = !eng.isSoftwareGl;
+
+        // Place separated part as a direct child of sourceGo with accurate relative transform
+        sourceGo.object3D.updateMatrixWorld(true);
+        em.targetMesh.updateMatrixWorld(true);
+        const relMatrix = sourceGo.object3D.matrixWorld
+          .clone()
+          .invert()
+          .multiply(em.targetMesh.matrixWorld);
+        relMatrix.decompose(newMesh.position, newMesh.quaternion, newMesh.scale);
+
+        const existingNames = new Set(eng.gameObjects.map((g) => g.name));
+        let partName = `${sourceGo.name}_Part`;
+        if (existingNames.has(partName)) {
+          let idx = 2;
+          while (existingNames.has(`${sourceGo.name}_Part_${idx}`)) idx++;
+          partName = `${sourceGo.name}_Part_${idx}`;
+        }
+
+        registerGameObject({
+          name: partName,
+          type: 'mesh',
+          object3D: newMesh,
+          parentId: sourceGo.id,
+          autoSelect: false,
+          meta: {
+            materialId: sourceGo.meta.materialId ?? null,
+            textureId: sourceGo.meta.textureId ?? null,
+            textureName: sourceGo.meta.textureName ?? null,
+            tileX: sourceGo.meta.tileX ?? 1,
+            tileY: sourceGo.meta.tileY ?? 1,
+          },
+        });
+        pushUndoSnapshot(snap);
+        logConsole(
+          `Faces séparées en enfant "${partName}" de "${sourceGo.name}" (sélectionnable dans la scène)`,
+          'ok'
+        );
+        return;
+      }
+
+      const snap = captureUndoSnapshot({
+        label: `Outil Maillage (${action})`,
+        gameObjects: eng.gameObjects,
+        nextId: eng.nextId,
+        selectedIds: eng.selectedIds,
+        selectedId: eng.selectedId,
+        includeMeshGeometry: true,
+        editModePolyMesh: cloneMeshForEditSnapshot(em.polyMesh),
+      });
+
+      if (action === 'poke') {
+        const record: LastEditOperatorRecord = {
+          id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'poke',
+          label: 'Poke Faces',
+          preMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          preSelVerts: new Set(em.selVerts),
+          preSelEdges: new Set(em.selEdges),
+          preSelFaces: new Set(em.selFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          params: { pokeOffset: 0 },
+        };
+        executeEditOperatorRecord(record);
+        pushUndoSnapshot(snap);
+        return;
+      }
+
+      if (action === 'smooth_verts') {
+        const record: LastEditOperatorRecord = {
+          id: `op_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'smooth_verts',
+          label: 'Smooth Vertices',
+          preMesh: cloneMeshForEditSnapshot(em.polyMesh),
+          preSelVerts: new Set(em.selVerts),
+          preSelEdges: new Set(em.selEdges),
+          preSelFaces: new Set(em.selFaces),
+          preSelectionMode: em.selectionMode,
+          preActiveVertId: em.activeVertId,
+          params: { factor: 0.5, repeat: 1 },
+        };
+        executeEditOperatorRecord(record);
+        pushUndoSnapshot(snap);
+        return;
+      }
+
+      if (action === 'recalc_normals') {
+        recalculateNormalsOutward(em.polyMesh);
+      } else if (action === 'flip_normals') {
+        flipFaceNormals(em.polyMesh, em.selFaces);
+      } else if (action === 'triangulate') {
+        const res = triangulateFaces(em.polyMesh, em.selFaces);
+        if (em.selectionMode === 'face' && em.selFaces.size > 0) em.selFaces = res.newFaceIds;
+      } else if (action === 'recalc_uv') {
+        recalculateBoxUVs(em.polyMesh);
+      } else if (action === 'mirror_x' || action === 'mirror_y' || action === 'mirror_z') {
+        const axis = action.slice(-1) as 'x' | 'y' | 'z';
+        const verts = getSelectedVertexIds(
+          em.polyMesh,
+          em.selectionMode,
+          em.selVerts,
+          em.selEdges,
+          em.selFaces
+        );
+        mirrorSelectedVertices(em.polyMesh, verts, axis);
+      }
+
+      em.lastOperator = null;
+      setEditLastOperator(null);
+      commitPolyMeshToGeometry(true, true);
+      pushUndoSnapshot(snap);
+      refreshAllColliderVisualizers();
+    },
+    [commitPolyMeshToGeometry, executeEditOperatorRecord, logConsole, pruneEditSelectionSets, pushUndoSnapshot, refreshAllColliderVisualizers, registerGameObject, syncEditStatsAndPivot]
   );
 
   const syncMouseButtonsForControls = useCallback(() => {
@@ -846,19 +4134,15 @@ export default function App() {
         syncMouseButtonsForControls();
         if (canvas) canvas.style.cursor = 'default';
 
-        const sel =
-          eng.selectedIds.length === 1
-            ? eng.gameObjects.find((g) => g.id === eng.selectedId)
-            : null;
-        const isEditingThisCollider = Boolean(
-          sel && eng.editingCollider && eng.editingCollider.goId === sel.id
-        );
-        if (sel && !eng.isPlaying && eng.sculpt.tool === 'none' && !isEditingThisCollider) {
-          eng.transformControls.attach(sel.object3D);
+        if (eng.editMode.active) {
+          syncEditStatsAndPivot(true);
+          return;
         }
+
+        syncObjectTransformGizmo();
       }
     },
-    [syncMouseButtonsForControls]
+    [syncEditStatsAndPivot, syncMouseButtonsForControls, syncObjectTransformGizmo]
   );
 
   const toggleGizmoSpace = useCallback(() => {
@@ -991,6 +4275,35 @@ export default function App() {
     setActiveAxisView(null);
     syncMouseButtonsForControls();
   }, [syncMouseButtonsForControls]);
+
+  const handleGizmoOrbitDrag = useCallback(
+    (dx: number, dy: number) => {
+      const eng = engineRef.current;
+      const activeCam = eng.activeEditorCamera || eng.editorCamera;
+      const oc = eng.orbitControls;
+      if (eng.isPlaying || !activeCam || !oc) return;
+
+      eng.focusAnim.active = false;
+      if (eng.activeAxisView !== null || eng.lockedFaceAxis !== null) {
+        eng.activeAxisView = null;
+        eng.lockedFaceAxis = null;
+        setActiveAxisView(null);
+        syncMouseButtonsForControls();
+      }
+
+      const offset = activeCam.position.clone().sub(oc.target);
+      const spherical = new THREE.Spherical().setFromVector3(offset);
+      spherical.theta -= dx * 0.012;
+      spherical.phi = THREE.MathUtils.clamp(spherical.phi - dy * 0.012, 0.03, Math.PI - 0.03);
+      offset.setFromSpherical(spherical);
+
+      activeCam.position.copy(oc.target).add(offset);
+      activeCam.lookAt(oc.target);
+      oc.update();
+      sceneGizmoRef.current?.updateFromCamera(activeCam.quaternion);
+    },
+    [syncMouseButtonsForControls]
+  );
 
   const togglePreciseOrtho = useCallback(() => {
     const eng = engineRef.current;
@@ -1217,7 +4530,12 @@ export default function App() {
     ) => {
       recordUndoBefore('Créer Caméra');
       const eng = engineRef.current;
-      const cam = new THREE.PerspectiveCamera(60, 16 / 9, 0.2, 500);
+      const wrapper = viewportWrapperRef.current;
+      const aspect =
+        wrapper && wrapper.clientWidth > 0 && wrapper.clientHeight > 0
+          ? wrapper.clientWidth / wrapper.clientHeight
+          : 16 / 9;
+      const cam = new THREE.PerspectiveCamera(60, aspect, 0.1, 1000);
       cam.position.copy(pos);
 
       const visualGroup = new THREE.Group();
@@ -1271,7 +4589,9 @@ export default function App() {
 
       const geom = new THREE.PlaneGeometry(width, depth, segments, segments);
       geom.rotateX(-Math.PI / 2);
-      applyProceduralTerrainHeights(geom, 2.8, 0.12, Math.random() * 100);
+      geom.computeVertexNormals();
+      geom.computeBoundingBox();
+      geom.computeBoundingSphere();
 
       const { material, splatRuntime } = createTerrainSplatMaterial(eng.textures);
 
@@ -1418,9 +4738,17 @@ export default function App() {
         return;
       }
 
-      go.object3D.traverse((child) => {
-        if (child instanceof THREE.Mesh && !child.userData.editorOnly) {
-          const mats = Array.isArray(child.material) ? child.material : [child.material];
+      const isDirectMesh = go.object3D instanceof THREE.Mesh;
+      const visitTexNode = (node: THREE.Object3D) => {
+        if (
+          node !== go.object3D &&
+          isDirectMesh &&
+          typeof node.userData?.gameObjectId === 'number'
+        ) {
+          return;
+        }
+        if (node instanceof THREE.Mesh && !node.userData.editorOnly) {
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
           mats.forEach((m) => {
             if (m) {
               m.map = clonedTex;
@@ -1431,7 +4759,11 @@ export default function App() {
             }
           });
         }
-      });
+        for (const ch of node.children) {
+          visitTexNode(ch);
+        }
+      };
+      visitTexNode(go.object3D);
 
       go.meta.textureId = texAsset.id;
       go.meta.textureName = texAsset.name;
@@ -1488,12 +4820,12 @@ export default function App() {
         const fallbackCounter = { n: 1 };
 
         const registerSubParts = (container: THREE.Object3D, parentId: number) => {
-          for (const child of container.children) {
+          for (const child of [...container.children]) {
             if (child.userData.editorOnly || !hasMeshDescendant(child)) continue;
 
             if (child instanceof THREE.Mesh) {
               const partName = child.name?.trim() || `${baseName}_Part_${fallbackCounter.n++}`;
-              registerGameObject({
+              const subMeshGo = registerGameObject({
                 name: partName,
                 type: 'model',
                 object3D: child,
@@ -1501,6 +4833,10 @@ export default function App() {
                 autoSelect: false,
                 meta: { textureName: null, tileX: 1, tileY: 1, sourceFile: mod.name },
               });
+              if (subMeshGo && child.children.some((c) => hasMeshDescendant(c))) {
+                expandedIds[subMeshGo.id] = true;
+                registerSubParts(child, subMeshGo.id);
+              }
             } else {
               // If this group is just the auto-wrapper around loadedGroup, descend cleanly
               if (child.userData.isModelContainer) {
@@ -1576,10 +4912,8 @@ export default function App() {
             loadedGroup = objLoader.parse(text);
           }
 
-          let partCount = 0;
           loadedGroup.traverse((child) => {
             if (child instanceof THREE.Mesh) {
-              partCount++;
               child.castShadow = !eng.isSoftwareGl;
               child.receiveShadow = !eng.isSoftwareGl;
               if (Array.isArray(child.material)) {
@@ -1590,24 +4924,12 @@ export default function App() {
             }
           });
 
-          const box = new THREE.Box3().setFromObject(loadedGroup);
-          const size = new THREE.Vector3();
-          box.getSize(size);
-          const maxDim = Math.max(size.x, size.y, size.z);
-          if (maxDim > 15 || (maxDim > 0 && maxDim < 0.2)) {
-            const factor = 3.5 / maxDim;
-            loadedGroup.scale.multiplyScalar(factor);
-            logConsole(`Échelle auto-ajustée pour ${file.name} (facteur ${factor.toFixed(3)})`);
+          const { root, partCount, autoScaleFactor } = normalizeImportedModelRoot(loadedGroup);
+          if (autoScaleFactor !== null) {
+            logConsole(
+              `Échelle auto-ajustée pour ${file.name} (facteur ${autoScaleFactor.toFixed(3)})`
+            );
           }
-
-          const boxAfter = new THREE.Box3().setFromObject(loadedGroup);
-          const center = new THREE.Vector3();
-          boxAfter.getCenter(center);
-          loadedGroup.position.set(-center.x, -boxAfter.min.y, -center.z);
-          loadedGroup.userData.isModelContainer = true;
-
-          const root = new THREE.Group();
-          root.add(loadedGroup);
 
           const modAsset: ModelAsset = {
             id: 'mod_' + Math.random().toString(36).slice(2, 9),
@@ -1695,6 +5017,9 @@ export default function App() {
   // Play / Stop
   const startGame = useCallback(() => {
     const eng = engineRef.current;
+    if (eng.editMode.active) {
+      exitEditMode();
+    }
     const mainCamGo =
       eng.gameObjects.find((g) => g.type === 'camera' && g.meta.isMain && g.active) ||
       eng.gameObjects.find((g) => g.type === 'camera' && g.active);
@@ -1711,6 +5036,8 @@ export default function App() {
       scl: g.object3D.scale.clone(),
     }));
     eng.playState.activeTriggers.clear();
+    eng.carRuntime.reset();
+    eng.cameraTpsRuntime.reset(eng.gameObjects);
     setActiveTriggerBanner(null);
 
     eng.isPlaying = true;
@@ -1739,13 +5066,28 @@ export default function App() {
     if (eng.orbitControls) eng.orbitControls.enabled = false;
     if (eng.renderer) eng.renderer.domElement.style.cursor = 'crosshair';
 
+    const wrapper = viewportWrapperRef.current;
+    if (
+      mainCamGo.object3D instanceof THREE.PerspectiveCamera &&
+      wrapper &&
+      wrapper.clientWidth > 0 &&
+      wrapper.clientHeight > 0
+    ) {
+      mainCamGo.object3D.aspect = wrapper.clientWidth / wrapper.clientHeight;
+      mainCamGo.object3D.updateProjectionMatrix();
+    }
+    mainCamGo.object3D.updateMatrixWorld(true);
+
     eng.gameObjects.forEach((g) => {
+      g.object3D.traverse((child) => {
+        if (child.userData?.editorOnly) child.visible = false;
+      });
       if (g.meta.visualGroup) g.meta.visualGroup.visible = false;
       disposeColliderVisualizers(g.object3D);
     });
 
     logConsole(`Jeu démarré sur la caméra "${mainCamGo.name}"`, 'ok');
-  }, [logConsole]);
+  }, [exitEditMode, logConsole]);
 
   const stopGame = useCallback(() => {
     const eng = engineRef.current;
@@ -1765,10 +5107,18 @@ export default function App() {
       }
     });
     restoreFollowingSunLights(eng.gameObjects);
+    eng.carRuntime.reset();
+    eng.cameraTpsRuntime.reset(eng.gameObjects);
 
     if (eng.editorOnlyGroup) eng.editorOnlyGroup.visible = true;
     if (eng.gizmoHelper) eng.gizmoHelper.visible = true;
     if (eng.orbitControls) eng.orbitControls.enabled = true;
+
+    eng.gameObjects.forEach((g) => {
+      g.object3D.traverse((child) => {
+        if (child.userData?.editorOnly) child.visible = true;
+      });
+    });
 
     setEditorTool(eng.editorTool);
     syncCameraEditorVisibility();
@@ -1910,8 +5260,51 @@ export default function App() {
     eng.transformControls = transformControls;
     eng.gizmoHelper = gizmoHelper;
 
+    const multiSelectPivot = new THREE.Group();
+    multiSelectPivot.userData.editorOnly = true;
+    scene.add(multiSelectPivot);
+    eng.multiSelectPivot = multiSelectPivot;
+
     transformControls.addEventListener('dragging-changed', (e) => {
       orbitControls.enabled = !e.value;
+      const em = eng.editMode;
+      if (em.active && em.polyMesh && em.targetMesh && em.visuals) {
+        if (e.value) {
+          const selVertIds = getSelectedVertexIds(
+            em.polyMesh,
+            em.selectionMode,
+            em.selVerts,
+            em.selEdges,
+            em.selFaces
+          );
+          const startPositions = new Map<number, THREE.Vector3>();
+          for (const vid of selVertIds) {
+            const v = em.polyMesh.vertices.get(vid);
+            if (v) startPositions.set(vid, v.pos.clone());
+          }
+          em.visuals.editPivot.updateMatrixWorld(true);
+          em.gizmoDrag = {
+            startPositions,
+            startPivotMatrixWorld: em.visuals.editPivot.matrixWorld.clone(),
+            undoSnap: captureUndoSnapshot({
+              label: 'Édition Maillage (Gizmo)',
+              gameObjects: eng.gameObjects,
+              nextId: eng.nextId,
+              selectedIds: eng.selectedIds,
+              selectedId: eng.selectedId,
+              includeMeshGeometry: true,
+            }),
+          };
+        } else if (em.gizmoDrag) {
+          pushUndoSnapshot(em.gizmoDrag.undoSnap);
+          em.gizmoDrag = null;
+          syncEditStatsAndPivot(true);
+          refreshAllColliderVisualizers();
+          syncReactObjects();
+        }
+        return;
+      }
+
       if (e.value) {
         const hasTerrainSel = eng.selectedIds.some((sid) =>
           eng.gameObjects.some((g) => g.id === sid && g.type === 'terrain')
@@ -1924,33 +5317,164 @@ export default function App() {
           selectedId: eng.selectedId,
           includeTerrainHeights: hasTerrainSel,
         });
+
+        if (
+          eng.selectedIds.length >= 1 &&
+          transformControls.object === eng.multiSelectPivot &&
+          eng.multiSelectPivot
+        ) {
+          const selectedSet = new Set(eng.selectedIds);
+          const topSelected = eng.gameObjects.filter((g) => {
+            if (!selectedSet.has(g.id)) return false;
+            let pid = g.parentId ?? null;
+            while (pid) {
+              if (selectedSet.has(pid)) return false;
+              const p = eng.gameObjects.find((x) => x.id === pid);
+              pid = p?.parentId ?? null;
+            }
+            return true;
+          });
+          eng.multiSelectPivot.updateMatrixWorld(true);
+          const pivotStartQuat = eng.multiSelectPivot.quaternion.clone();
+          const pivotStartQuatInv = pivotStartQuat.clone().invert();
+          eng.multiSelectDrag = {
+            pivotStartPos: eng.multiSelectPivot.position.clone(),
+            pivotStartQuat,
+            pivotStartQuatInv,
+            items: topSelected.map((go) => {
+              go.object3D.updateMatrixWorld(true);
+              const startWorldPos = new THREE.Vector3();
+              const startWorldQuat = new THREE.Quaternion();
+              go.object3D.getWorldPosition(startWorldPos);
+              go.object3D.getWorldQuaternion(startWorldQuat);
+              const parentInvMatrixWorld = go.object3D.parent
+                ? go.object3D.parent.matrixWorld.clone().invert()
+                : new THREE.Matrix4();
+              const parentInvWorldQuat = new THREE.Quaternion();
+              if (go.object3D.parent && go.object3D.parent !== scene) {
+                go.object3D.parent.getWorldQuaternion(parentInvWorldQuat);
+                parentInvWorldQuat.invert();
+              }
+              return {
+                go,
+                startWorldPos,
+                startWorldQuat,
+                startLocalScale: go.object3D.scale.clone(),
+                parentInvMatrixWorld,
+                parentInvWorldQuat,
+              };
+            }),
+          };
+        } else {
+          eng.multiSelectDrag = null;
+        }
       } else if (eng.pendingGizmoUndo) {
-        const selTerrain =
-          eng.selectedIds.length === 1
-            ? eng.gameObjects.find((g) => g.id === eng.selectedId && g.type === 'terrain')
-            : null;
-        if (selTerrain) {
-          const prevItem = eng.pendingGizmoUndo.items.find((it) => it.id === selTerrain.id);
-          if (
-            prevItem &&
-            Math.abs(prevItem.position.y - selTerrain.object3D.position.y) > 1e-4
-          ) {
-            stitchNeighborsToModifiedTerrain(selTerrain, eng.gameObjects);
-            refreshAllColliderVisualizers();
+        if (eng.multiSelectDrag) {
+          let stitchedTerrain = false;
+          for (const item of eng.multiSelectDrag.items) {
+            if (item.go.type !== 'terrain') continue;
+            const prevItem = eng.pendingGizmoUndo.items.find((it) => it.id === item.go.id);
+            if (
+              prevItem &&
+              Math.abs(prevItem.position.y - item.go.object3D.position.y) > 1e-4
+            ) {
+              stitchNeighborsToModifiedTerrain(item.go, eng.gameObjects);
+              stitchedTerrain = true;
+            }
           }
+          if (stitchedTerrain) refreshAllColliderVisualizers();
           syncTerrainNeighborVisuals();
+          eng.multiSelectDrag = null;
+          syncObjectTransformGizmo();
+        } else {
+          const selTerrain =
+            eng.selectedIds.length === 1
+              ? eng.gameObjects.find((g) => g.id === eng.selectedId && g.type === 'terrain')
+              : null;
+          if (selTerrain) {
+            const prevItem = eng.pendingGizmoUndo.items.find((it) => it.id === selTerrain.id);
+            if (
+              prevItem &&
+              Math.abs(prevItem.position.y - selTerrain.object3D.position.y) > 1e-4
+            ) {
+              stitchNeighborsToModifiedTerrain(selTerrain, eng.gameObjects);
+              refreshAllColliderVisualizers();
+            }
+            syncTerrainNeighborVisuals();
+          }
         }
         pushUndoSnapshot(eng.pendingGizmoUndo);
         eng.pendingGizmoUndo = null;
       }
     });
     transformControls.addEventListener('objectChange', () => {
+      const em = eng.editMode;
+      if (em.active && em.gizmoDrag && em.polyMesh && em.targetMesh && em.visuals) {
+        em.targetMesh.updateMatrixWorld(true);
+        em.visuals.editPivot.updateMatrixWorld(true);
+        const invMeshWorld = em.targetMesh.matrixWorld.clone().invert();
+        const invStartPivot = em.gizmoDrag.startPivotMatrixWorld.clone().invert();
+        const localDelta = invMeshWorld
+          .multiply(em.visuals.editPivot.matrixWorld)
+          .multiply(invStartPivot)
+          .multiply(em.targetMesh.matrixWorld);
+        for (const [vid, orig] of em.gizmoDrag.startPositions) {
+          const v = em.polyMesh.vertices.get(vid);
+          if (v) v.pos.copy(orig).applyMatrix4(localDelta);
+        }
+        commitPolyMeshToGeometry(true, false);
+      } else if (
+        eng.multiSelectDrag &&
+        eng.multiSelectPivot &&
+        transformControls.object === eng.multiSelectPivot
+      ) {
+        const pivotPos = eng.multiSelectPivot.position;
+        const deltaQuat = eng.multiSelectPivot.quaternion
+          .clone()
+          .multiply(eng.multiSelectDrag.pivotStartQuatInv);
+        const sx = eng.multiSelectPivot.scale.x;
+        const sy = eng.multiSelectPivot.scale.y;
+        const sz = eng.multiSelectPivot.scale.z;
+        const offset = new THREE.Vector3();
+        const newWorldPos = new THREE.Vector3();
+        const newWorldQuat = new THREE.Quaternion();
+        for (const item of eng.multiSelectDrag.items) {
+          offset.copy(item.startWorldPos).sub(eng.multiSelectDrag.pivotStartPos);
+          offset.applyQuaternion(eng.multiSelectDrag.pivotStartQuatInv);
+          offset.set(offset.x * sx, offset.y * sy, offset.z * sz);
+          offset.applyQuaternion(eng.multiSelectPivot.quaternion);
+          newWorldPos.copy(pivotPos).add(offset);
+
+          if (item.go.object3D.parent && item.go.object3D.parent !== scene) {
+            newWorldPos.applyMatrix4(item.parentInvMatrixWorld);
+          }
+          item.go.object3D.position.copy(newWorldPos);
+
+          newWorldQuat.copy(deltaQuat).multiply(item.startWorldQuat);
+          if (item.go.object3D.parent && item.go.object3D.parent !== scene) {
+            newWorldQuat.premultiply(item.parentInvWorldQuat);
+          }
+          item.go.object3D.quaternion.copy(newWorldQuat);
+
+          item.go.object3D.scale.set(
+            Math.max(0.01, item.startLocalScale.x * sx),
+            Math.max(0.01, item.startLocalScale.y * sy),
+            Math.max(0.01, item.startLocalScale.z * sz)
+          );
+          item.go.object3D.updateMatrixWorld(true);
+        }
+        refreshAllColliderVisualizers();
+        syncTerrainNeighborVisuals();
+      }
       setTransformRevision((r) => r + 1);
     });
 
     const editorOnlyGroup = new THREE.Group();
     scene.add(editorOnlyGroup);
     eng.editorOnlyGroup = editorOnlyGroup;
+
+    const editVisuals = new EditModeVisuals(editorOnlyGroup);
+    eng.editMode.visuals = editVisuals;
 
     const outlineManager = new SelectionOutlineManager(editorOnlyGroup);
     eng.outlineManager = outlineManager;
@@ -2434,20 +5958,7 @@ export default function App() {
     const restoreGizmoAfterBlenderScale = () => {
       orbitControls.enabled = true;
       renderer.domElement.style.cursor = eng.editorTool === 'hand' ? 'grab' : 'default';
-      if (
-        !eng.isPlaying &&
-        eng.editorTool !== 'hand' &&
-        eng.sculpt.tool === 'none' &&
-        eng.selectedIds.length === 1
-      ) {
-        const sel = eng.gameObjects.find((g) => g.id === eng.selectedId);
-        const isEditingThis = Boolean(
-          sel && eng.editingCollider && eng.editingCollider.goId === sel.id
-        );
-        if (sel && !isEditingThis) {
-          transformControls.attach(sel.object3D);
-        }
-      }
+      syncObjectTransformGizmo();
     };
 
     const confirmBlenderScale = () => {
@@ -2501,13 +6012,7 @@ export default function App() {
       });
 
       const worldPivot = new THREE.Vector3();
-      const tmpWorld = new THREE.Vector3();
-      targets.forEach((g) => {
-        g.object3D.updateMatrixWorld(true);
-        g.object3D.getWorldPosition(tmpWorld);
-        worldPivot.add(tmpWorld);
-      });
-      worldPivot.divideScalar(targets.length);
+      computeSelectionWorldCenter(targets, worldPivot);
 
       const rect = renderer.domElement.getBoundingClientRect();
       const activeCam = eng.activeEditorCamera || editorCamera;
@@ -2545,6 +6050,10 @@ export default function App() {
     };
 
     const performUndo = () => {
+      if (eng.editMode.modal) {
+        cancelEditModal();
+        return;
+      }
       if (eng.blenderScale) {
         cancelBlenderScale();
         return;
@@ -2559,6 +6068,11 @@ export default function App() {
         selectedId: eng.selectedId,
         includeTerrainHeights: snap.hasTerrainHeights,
         includeTerrainSplat: snap.hasTerrainSplat,
+        includeMeshGeometry: snap.hasMeshGeometry,
+        editModePolyMesh:
+          eng.editMode.active && eng.editMode.polyMesh
+            ? cloneMeshForEditSnapshot(eng.editMode.polyMesh)
+            : undefined,
       });
       eng.redoStack.push(redoSnap);
 
@@ -2575,6 +6089,22 @@ export default function App() {
       setEditingCollider(null);
       syncReactObjects();
       applySelectionState(snap.selectedIds, snap.selectedId);
+      if (eng.editMode.active && eng.editMode.goId !== null) {
+        const emGo = eng.gameObjects.find((g) => g.id === eng.editMode.goId);
+        const emMesh = findEditableMeshForGo(emGo);
+        if (emGo && emMesh) {
+          eng.editMode.targetMesh = emMesh;
+          eng.editMode.polyMesh = snap.editModePolyMesh
+            ? cloneMeshForEditSnapshot(snap.editModePolyMesh as PolyMeshData)
+            : polyMeshFromBufferGeometry(emMesh.geometry);
+          pruneEditSelectionSets();
+          commitPolyMeshToGeometry(false, true);
+        } else {
+          exitEditMode();
+        }
+      }
+      eng.editMode.lastOperator = null;
+      setEditLastOperator(null);
       syncCameraEditorVisibility();
       refreshAllColliderVisualizers();
       setTransformRevision((r) => r + 1);
@@ -2583,7 +6113,7 @@ export default function App() {
     };
 
     const performRedo = () => {
-      if (eng.blenderScale) return;
+      if (eng.blenderScale || eng.editMode.modal) return;
       const snap = eng.redoStack.pop();
       if (!snap || !eng.scene) return;
       const undoSnap = captureUndoSnapshot({
@@ -2594,6 +6124,11 @@ export default function App() {
         selectedId: eng.selectedId,
         includeTerrainHeights: snap.hasTerrainHeights,
         includeTerrainSplat: snap.hasTerrainSplat,
+        includeMeshGeometry: snap.hasMeshGeometry,
+        editModePolyMesh:
+          eng.editMode.active && eng.editMode.polyMesh
+            ? cloneMeshForEditSnapshot(eng.editMode.polyMesh)
+            : undefined,
       });
       eng.undoStack.push(undoSnap);
 
@@ -2610,6 +6145,22 @@ export default function App() {
       setEditingCollider(null);
       syncReactObjects();
       applySelectionState(snap.selectedIds, snap.selectedId);
+      if (eng.editMode.active && eng.editMode.goId !== null) {
+        const emGo = eng.gameObjects.find((g) => g.id === eng.editMode.goId);
+        const emMesh = findEditableMeshForGo(emGo);
+        if (emGo && emMesh) {
+          eng.editMode.targetMesh = emMesh;
+          eng.editMode.polyMesh = snap.editModePolyMesh
+            ? cloneMeshForEditSnapshot(snap.editModePolyMesh as PolyMeshData)
+            : polyMeshFromBufferGeometry(emMesh.geometry);
+          pruneEditSelectionSets();
+          commitPolyMeshToGeometry(false, true);
+        } else {
+          exitEditMode();
+        }
+      }
+      eng.editMode.lastOperator = null;
+      setEditLastOperator(null);
       syncCameraEditorVisibility();
       refreshAllColliderVisualizers();
       setTransformRevision((r) => r + 1);
@@ -2621,19 +6172,103 @@ export default function App() {
     let pointerDownPos = { x: 0, y: 0 };
 
     const onContextMenu = (e: MouseEvent) => {
-      if (eng.suppressNextContextMenu || eng.blenderScale) {
+      if (eng.suppressNextContextMenu || eng.blenderScale || eng.editMode.modal) {
         e.preventDefault();
         eng.suppressNextContextMenu = false;
+      }
+    };
+
+    const onWheelEditModal = (e: WheelEvent) => {
+      const em = eng.editMode;
+      if (em.active && em.modal && (em.modal.tool === 'loop_cut' || em.modal.tool === 'bevel')) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleEditAdjustModalCount(e.deltaY < 0 ? 1 : -1);
       }
     };
 
     const onPointerDown = (e: PointerEvent) => {
       pointerDownPos = { x: e.clientX, y: e.clientY };
       eng.lastPointerPos = { x: e.clientX, y: e.clientY };
+      if (objectApplyMenuOpenRef.current) {
+        setObjectApplyMenuOpen(false);
+      }
 
       if (eng.isPlaying) {
         eng.playState.isLooking = true;
         return;
+      }
+
+      if (eng.editMode.active && eng.editMode.modal) {
+        const modal = eng.editMode.modal;
+        if (modal.tool === 'loop_cut' && modal.loopCutPhase === 'slide') {
+          if (e.button === 2) {
+            // Blender: right-click during Edge Slide snaps cut to exact center (0.5) and confirms
+            eng.suppressNextContextMenu = true;
+            if (modal.loopCutRing && modal.loopCutRing.length > 0) {
+              const working = cloneMeshForEditSnapshot(modal.startMesh);
+              const res = applyLoopCut(working, modal.loopCutRing, modal.loopCutCuts, 0.5);
+              eng.editMode.polyMesh = working;
+              eng.editMode.selEdges = res.newEdgeKeys;
+              modal.loopCutSlideT = 0.5;
+              commitPolyMeshToGeometry(true, false);
+            }
+            confirmEditModal();
+            return;
+          }
+          if (e.button === 0) {
+            confirmEditModal();
+            return;
+          }
+        }
+        if (e.button === 2) {
+          eng.suppressNextContextMenu = true;
+          cancelEditModal();
+          return;
+        }
+        if (e.button === 0) {
+          if (modal.tool === 'box_select') {
+            const rect = renderer.domElement.getBoundingClientRect();
+            modal.boxDragging = true;
+            modal.boxStartX = e.clientX - rect.left;
+            modal.boxStartY = e.clientY - rect.top;
+            updateEditModalTool(e.clientX, e.clientY, e.shiftKey);
+            return;
+          }
+          if (modal.tool === 'loop_cut') {
+            if (modal.loopCutHover && eng.editMode.polyMesh) {
+              const ring = findLoopCutRing(eng.editMode.polyMesh, modal.loopCutHover.edgeKey);
+              if (ring.length > 0) {
+                const seg0 = ring[0];
+                const pu0 = modal.startMesh.vertices.get(seg0.u0)?.pos;
+                const pu1 = modal.startMesh.vertices.get(seg0.u1)?.pos;
+                const pw0 = modal.startMesh.vertices.get(seg0.w0)?.pos;
+                const pw1 = modal.startMesh.vertices.get(seg0.w1)?.pos;
+                if (pu0 && pu1 && pw0 && pw1) {
+                  modal.loopCutPhase = 'slide';
+                  modal.loopCutRing = ring;
+                  modal.loopCutStartEdgeKey = modal.loopCutHover.edgeKey;
+                  modal.loopCutSlideSpan = {
+                    aLocal: pu0.clone().add(pw0).multiplyScalar(0.5),
+                    bLocal: pu1.clone().add(pw1).multiplyScalar(0.5),
+                  };
+                  modal.loopCutSlideAnchorX = e.clientX;
+                  modal.loopCutSlideAnchorY = e.clientY;
+                  modal.loopCutSlideT = 0.5;
+                  updateEditModalTool(e.clientX, e.clientY, e.shiftKey);
+                  return;
+                }
+              }
+            }
+            cancelEditModal();
+            return;
+          }
+          if (modal.tool === 'knife') {
+            return;
+          }
+          confirmEditModal();
+          return;
+        }
       }
 
       if (eng.blenderScale) {
@@ -2799,12 +6434,23 @@ export default function App() {
       eng.lastPointerPos = { x: e.clientX, y: e.clientY };
 
       if (eng.isPlaying && eng.playState.isLooking) {
-        eng.playState.yaw -= e.movementX * 0.003;
-        eng.playState.pitch = THREE.MathUtils.clamp(
-          eng.playState.pitch - e.movementY * 0.003,
-          -Math.PI / 2 + 0.05,
-          Math.PI / 2 - 0.05
-        );
+        const activeCamGo = eng.gameObjects.find((g) => g.id === eng.playState.activeCameraId);
+        const activeTps = eng.cameraTpsRuntime.getActiveTpsComponent(activeCamGo);
+        if (activeCamGo && activeTps && activeTps.targetGoId && activeTps.allowMouseOrbit) {
+          eng.cameraTpsRuntime.addOrbitDelta(activeCamGo.id, e.movementX, e.movementY);
+        } else {
+          eng.playState.yaw -= e.movementX * 0.003;
+          eng.playState.pitch = THREE.MathUtils.clamp(
+            eng.playState.pitch - e.movementY * 0.003,
+            -Math.PI / 2 + 0.05,
+            Math.PI / 2 - 0.05
+          );
+        }
+        return;
+      }
+
+      if (!eng.isPlaying && eng.editMode.active && eng.editMode.modal) {
+        updateEditModalTool(e.clientX, e.clientY, e.shiftKey);
         return;
       }
 
@@ -2938,6 +6584,71 @@ export default function App() {
         return;
       }
 
+      if (eng.editMode.active && eng.editMode.modal) {
+        const modal = eng.editMode.modal;
+        const movedModal = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+        if (modal.tool === 'box_select' && modal.boxDragging && e.button === 0) {
+          modal.boxDragging = false;
+          const rect = renderer.domElement.getBoundingClientRect();
+          const mx = e.clientX - rect.left;
+          const my = e.clientY - rect.top;
+          const box = {
+            x: Math.min(modal.boxStartX, mx),
+            y: Math.min(modal.boxStartY, my),
+            w: Math.abs(mx - modal.boxStartX),
+            h: Math.abs(my - modal.boxStartY),
+          };
+          if (eng.editMode.targetMesh && eng.editMode.polyMesh && box.w > 3 && box.h > 3) {
+            const res = selectElementsInScreenBox({
+              box,
+              renderer,
+              camera: eng.activeEditorCamera || editorCamera,
+              targetMesh: eng.editMode.targetMesh,
+              polyMesh: eng.editMode.polyMesh,
+              mode: eng.editMode.selectionMode,
+              xray: eng.editMode.xray,
+            });
+            if (!e.shiftKey) {
+              eng.editMode.selVerts.clear();
+              eng.editMode.selEdges.clear();
+              eng.editMode.selFaces.clear();
+            }
+            res.verts.forEach((v) => eng.editMode.selVerts.add(v));
+            res.edges.forEach((ek) => eng.editMode.selEdges.add(ek));
+            res.faces.forEach((f) => eng.editMode.selFaces.add(f));
+          }
+          confirmEditModal();
+          return;
+        }
+        if (modal.tool === 'knife' && e.button === 0 && movedModal < 5 && e.target === renderer.domElement) {
+          if (eng.editMode.targetMesh && eng.editMode.polyMesh) {
+            const snap = pickKnifeSnapPoint({
+              clientX: e.clientX,
+              clientY: e.clientY,
+              renderer,
+              camera: eng.activeEditorCamera || editorCamera,
+              targetMesh: eng.editMode.targetMesh,
+              polyMesh: eng.editMode.polyMesh,
+            });
+            if (snap) {
+              modal.knifePoints.push(snap);
+              updateEditModalTool(e.clientX, e.clientY, e.shiftKey);
+            }
+          }
+          return;
+        }
+        if (
+          modal.tool === 'loop_cut' &&
+          modal.loopCutPhase === 'slide' &&
+          e.button === 0 &&
+          movedModal >= 6
+        ) {
+          confirmEditModal();
+          return;
+        }
+        return;
+      }
+
       if (eng.blenderScale) {
         return;
       }
@@ -2982,6 +6693,101 @@ export default function App() {
 
       const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (
+        eng.editMode.active &&
+        eng.editMode.targetMesh &&
+        eng.editMode.polyMesh &&
+        e.button === 0 &&
+        moved < 5 &&
+        !transformControls.dragging &&
+        e.target === renderer.domElement
+      ) {
+        const em = eng.editMode;
+        const activeCam = eng.activeEditorCamera || editorCamera;
+        if (e.altKey && (em.selectionMode === 'edge' || em.selectionMode === 'face')) {
+          if (em.selectionMode === 'edge') {
+            const picked = pickEditElement({
+              clientX: e.clientX,
+              clientY: e.clientY,
+              renderer,
+              camera: activeCam,
+              targetMesh: em.targetMesh!,
+              polyMesh: em.polyMesh!,
+              mode: 'edge',
+              xray: em.xray,
+            });
+            if (picked.edgeKey) {
+              const loop = findEdgeLoop(em.polyMesh!, picked.edgeKey);
+              if (!e.shiftKey) em.selEdges.clear();
+              for (const lk of loop) em.selEdges.add(lk);
+              syncEditStatsAndPivot(true);
+              return;
+            }
+          } else {
+            const loopHit = pickLoopCutEdge({
+              clientX: e.clientX,
+              clientY: e.clientY,
+              renderer,
+              camera: activeCam,
+              targetMesh: em.targetMesh!,
+              polyMesh: em.polyMesh!,
+            });
+            if (loopHit) {
+              const fLoop = findFaceLoop(em.polyMesh!, loopHit.edgeKey);
+              if (!e.shiftKey) em.selFaces.clear();
+              for (const fid of fLoop) em.selFaces.add(fid);
+              syncEditStatsAndPivot(true);
+              return;
+            }
+          }
+        }
+
+        const picked = pickEditElement({
+          clientX: e.clientX,
+          clientY: e.clientY,
+          renderer,
+          camera: activeCam,
+          targetMesh: em.targetMesh!,
+          polyMesh: em.polyMesh!,
+          mode: em.selectionMode,
+          xray: em.xray,
+        });
+
+        if (em.selectionMode === 'vertex') {
+          if (!e.shiftKey) em.selVerts.clear();
+          if (picked.vertId !== undefined) {
+            if (e.shiftKey && em.selVerts.has(picked.vertId)) {
+              em.selVerts.delete(picked.vertId);
+            } else {
+              em.selVerts.add(picked.vertId);
+              em.activeVertId = picked.vertId;
+            }
+          } else if (!e.shiftKey) {
+            em.activeVertId = null;
+          }
+        } else if (em.selectionMode === 'edge') {
+          if (!e.shiftKey) em.selEdges.clear();
+          if (picked.edgeKey) {
+            if (e.shiftKey && em.selEdges.has(picked.edgeKey)) {
+              em.selEdges.delete(picked.edgeKey);
+            } else {
+              em.selEdges.add(picked.edgeKey);
+            }
+          }
+        } else {
+          if (!e.shiftKey) em.selFaces.clear();
+          if (picked.faceId !== undefined) {
+            if (e.shiftKey && em.selFaces.has(picked.faceId)) {
+              em.selFaces.delete(picked.faceId);
+            } else {
+              em.selFaces.add(picked.faceId);
+            }
+          }
+        }
+        syncEditStatsAndPivot(true);
+        return;
+      }
+
+      if (
         e.button === 0 &&
         moved < 5 &&
         !transformControls.dragging &&
@@ -3002,19 +6808,23 @@ export default function App() {
           .map((g) => g.object3D);
         const hits = _raycaster.intersectObjects(roots, true);
 
-        const validHit = hits.find((h) => {
-          let cur: THREE.Object3D | null = h.object;
+        const isHitVisible = (obj: THREE.Object3D): boolean => {
+          let cur: THREE.Object3D | null = obj;
           while (cur) {
-            if (!cur.visible) {
-              return false;
-            }
+            if (!cur.visible) return false;
             cur = cur.parent;
           }
-          if (!h.object.userData.editorOnly) return true;
-          let p: THREE.Object3D | null = h.object;
-          while (p && !p.userData.gameObjectId) p = p.parent;
-          return p?.userData.gameObjectId && eng.selectedIds.includes(p.userData.gameObjectId);
-        });
+          return true;
+        };
+
+        const validHit =
+          hits.find((h) => isHitVisible(h.object) && !h.object.userData.editorOnly) ??
+          hits.find((h) => {
+            if (!isHitVisible(h.object)) return false;
+            let p: THREE.Object3D | null = h.object;
+            while (p && !p.userData.gameObjectId) p = p.parent;
+            return Boolean(p?.userData.gameObjectId && eng.selectedIds.includes(p.userData.gameObjectId));
+          });
 
         if (validHit) {
           let hitObj: THREE.Object3D | null = validHit.object;
@@ -3022,8 +6832,16 @@ export default function App() {
             hitObj = hitObj.parent;
           }
           if (hitObj && hitObj.userData.gameObjectId) {
-            selectGameObject(hitObj.userData.gameObjectId, {
-              toggle: e.ctrlKey || e.metaKey,
+            const toggle = e.ctrlKey || e.metaKey;
+            const resolvedGoId = resolveUnityClickSelectionId({
+              hitGoId: hitObj.userData.gameObjectId,
+              gameObjects: eng.gameObjects,
+              selectedIds: eng.selectedIds,
+              selectedId: eng.selectedId,
+              toggle,
+            });
+            selectGameObject(resolvedGoId, {
+              toggle,
             });
           }
         } else if (!e.ctrlKey && !e.metaKey) {
@@ -3034,6 +6852,7 @@ export default function App() {
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
     renderer.domElement.addEventListener('contextmenu', onContextMenu);
+    renderer.domElement.addEventListener('wheel', onWheelEditModal, { capture: true, passive: false });
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
 
@@ -3058,12 +6877,197 @@ export default function App() {
       const hasMod = e.ctrlKey || e.metaKey;
 
       if (hasMod) {
+        if (e.code === 'Space') {
+          e.preventDefault();
+          setSceneExpanded((prev) => !prev);
+          return;
+        }
         if (k === 'z' && !e.shiftKey) {
           e.preventDefault();
           performUndo();
+          return;
         } else if ((k === 'z' && e.shiftKey) || k === 'y') {
           e.preventDefault();
           performRedo();
+          return;
+        }
+        if (eng.editMode.active) {
+          if (k === 'r') {
+            e.preventDefault();
+            startEditModalTool('loop_cut');
+          } else if (k === 'b') {
+            e.preventDefault();
+            startEditModalTool('bevel');
+          } else if (k === 'i') {
+            e.preventDefault();
+            handleEditAction('invert_sel');
+          } else if (k === 't') {
+            e.preventDefault();
+            handleEditAction('triangulate');
+          } else if (k === '+' || k === '=') {
+            e.preventDefault();
+            handleEditAction('grow_sel');
+          } else if (k === '-') {
+            e.preventDefault();
+            handleEditAction('shrink_sel');
+          }
+        } else if (k === 'a') {
+          e.preventDefault();
+          if (eng.selectedIds.length === 0) {
+            logConsole('Sélectionnez au moins un objet avant Ctrl+A (Appliquer).', 'warn');
+            return;
+          }
+          const rect = renderer.domElement.getBoundingClientRect();
+          const px = eng.lastPointerPos
+            ? eng.lastPointerPos.x - rect.left
+            : rect.width * 0.5;
+          const py = eng.lastPointerPos
+            ? eng.lastPointerPos.y - rect.top
+            : rect.height * 0.5;
+          setObjectApplyMenuPos({
+            x: THREE.MathUtils.clamp(px, 12, Math.max(12, rect.width - 236)),
+            y: THREE.MathUtils.clamp(py, 12, Math.max(12, rect.height - 190)),
+          });
+          setObjectApplyMenuOpen((prev) => !prev);
+        }
+        return;
+      }
+
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        toggleEditMode();
+        return;
+      }
+
+      if (eng.editMode.active) {
+        const modal = eng.editMode.modal;
+        if (modal) {
+          if (k === 'x' || k === 'y' || k === 'z') {
+            e.preventDefault();
+            if (modal.tool === 'extrude' || modal.tool === 'extrude_individual') {
+              // Convert extrude into free axis-locked grab
+              modal.tool = 'grab';
+              if (eng.editMode.polyMesh) {
+                modal.startMesh = cloneMeshForEditSnapshot(eng.editMode.polyMesh);
+              }
+              modal.startVerts = new Set(eng.editMode.selVerts);
+              modal.startEdges = new Set(eng.editMode.selEdges);
+              modal.startFaces = new Set(eng.editMode.selFaces);
+              for (const vid of modal.moveVerts) {
+                const v = eng.editMode.polyMesh?.vertices.get(vid);
+                if (v) modal.startVertPositions.set(vid, v.pos.clone());
+              }
+              modal.startClientX = modal.lastClientX;
+              modal.startClientY = modal.lastClientY;
+              setEditModalTool('grab');
+            }
+            const nextAxis: EditAxisLock = e.shiftKey
+              ? k === 'x'
+                ? 'yz'
+                : k === 'y'
+                ? 'xz'
+                : 'xy'
+              : (k as EditAxisLock);
+            modal.axis = modal.axis === nextAxis ? 'all' : nextAxis;
+            updateEditModalTool(modal.lastClientX, modal.lastClientY, e.shiftKey);
+          } else if (k === '+' || k === '=' || e.code === 'ArrowUp') {
+            e.preventDefault();
+            handleEditAdjustModalCount(1);
+          } else if (k === '-' || k === '_' || e.code === 'ArrowDown') {
+            e.preventDefault();
+            handleEditAdjustModalCount(-1);
+          } else if (e.code === 'Enter' || e.code === 'NumpadEnter' || (modal.tool === 'knife' && e.code === 'Space')) {
+            e.preventDefault();
+            confirmEditModal();
+          } else if (e.code === 'Escape') {
+            e.preventDefault();
+            cancelEditModal();
+          }
+          return;
+        }
+
+        if (e.altKey) {
+          if (k === 'e') {
+            e.preventDefault();
+            setEditPopupMenu((p) => (p === 'extrude' ? null : 'extrude'));
+          } else if (k === 'a') {
+            e.preventDefault();
+            handleEditDeselectAll();
+          } else if (k === 'z') {
+            e.preventDefault();
+            toggleEditXray();
+          } else if (k === 'n') {
+            e.preventDefault();
+            handleEditAction('recalc_normals');
+          } else if (k === 'h') {
+            e.preventDefault();
+            handleEditUnhideAll();
+          }
+          return;
+        }
+
+        if (e.key === '1') setEditSelectionModeHandler('vertex');
+        else if (e.key === '2') setEditSelectionModeHandler('edge');
+        else if (e.key === '3') setEditSelectionModeHandler('face');
+        else if (k === 'a') {
+          e.preventDefault();
+          handleEditSelectAll();
+        } else if (k === 'b') {
+          e.preventDefault();
+          startEditModalTool('box_select');
+        } else if (k === 'g') {
+          e.preventDefault();
+          startEditModalTool('grab');
+        } else if (k === 'r') {
+          e.preventDefault();
+          startEditModalTool('rotate');
+        } else if (k === 's') {
+          e.preventDefault();
+          startEditModalTool('scale');
+        } else if (k === 'e') {
+          e.preventDefault();
+          startEditModalTool('extrude');
+        } else if (k === 'i') {
+          e.preventDefault();
+          startEditModalTool('inset');
+        } else if (k === 'k') {
+          e.preventDefault();
+          startEditModalTool('knife');
+        } else if (k === 'u') {
+          e.preventDefault();
+          setEditPopupMenu((p) => (p === 'uv' ? null : 'uv'));
+        } else if (k === 'f') {
+          e.preventDefault();
+          handleEditFill();
+        } else if (k === 'm') {
+          e.preventDefault();
+          setEditPopupMenu((p) => (p === 'merge' ? null : 'merge'));
+        } else if (k === 'x' || e.code === 'Delete') {
+          e.preventDefault();
+          setEditPopupMenu((p) => (p === 'delete' ? null : 'delete'));
+        } else if (k === 'd' && e.shiftKey) {
+          e.preventDefault();
+          handleEditDuplicate();
+        } else if (k === 'h') {
+          e.preventDefault();
+          handleEditHide(e.shiftKey);
+        } else if (k === 'l') {
+          e.preventDefault();
+          handleEditAction('select_linked');
+        } else if (k === 'n' && e.shiftKey) {
+          e.preventDefault();
+          handleEditAction('recalc_normals');
+        } else if (k === 'p') {
+          e.preventDefault();
+          handleEditAction('separate');
+        } else if (k === 'q') {
+          setEditorTool('hand');
+        } else if (k === 'w') {
+          setEditorTool('translate');
+        } else if (e.code === 'NumpadDecimal') {
+          focusSelectedObject();
+        } else if (e.code === 'Escape') {
+          setEditPopupMenu(null);
         }
         return;
       }
@@ -3088,7 +7092,33 @@ export default function App() {
         return;
       }
 
-      if (e.altKey) return;
+      if (e.altKey) {
+        if (k === 'h') {
+          e.preventDefault();
+          unhideAllObjects();
+        }
+        return;
+      }
+
+      if (objectApplyMenuOpenRef.current) {
+        if (k === 's') {
+          e.preventDefault();
+          applyTransformToSelected('scale');
+        } else if (k === 'r') {
+          e.preventDefault();
+          applyTransformToSelected('rotation');
+        } else if (k === 'l') {
+          e.preventDefault();
+          applyTransformToSelected('location');
+        } else if (k === 'a') {
+          e.preventDefault();
+          applyTransformToSelected('all');
+        } else if (e.code === 'Escape') {
+          e.preventDefault();
+          setObjectApplyMenuOpen(false);
+        }
+        return;
+      }
 
       if (k === 'q') setEditorTool('hand');
       else if (k === 'w') setEditorTool('translate');
@@ -3097,6 +7127,13 @@ export default function App() {
       else if (k === 's') {
         e.preventDefault();
         startBlenderScale();
+      } else if (k === 'h') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          hideUnselectedObjects();
+        } else {
+          hideSelectedObjects();
+        }
       } else if (k === 'f') focusSelectedObject();
       else if (k === 'x') toggleGizmoSpace();
       else if (e.code === 'Delete' && eng.selectedIds.length > 0) {
@@ -3150,68 +7187,97 @@ export default function App() {
       const speed = (camGo.meta.moveSpeed || 9) * dt;
       const keys = eng.playState.keys;
 
-      _camEuler.set(eng.playState.pitch, eng.playState.yaw, 0, 'YXZ');
-      cam.quaternion.setFromEuler(_camEuler);
-
-      _forward.set(0, 0, -1).applyQuaternion(cam.quaternion);
-      _right.set(1, 0, 0).applyQuaternion(cam.quaternion);
-
-      if (camGo.meta.controlMode === 'fps_terrain') {
-        _forward.y = 0;
-        if (_forward.lengthSq() > 0) _forward.normalize();
-        _right.y = 0;
-        if (_right.lengthSq() > 0) _right.normalize();
+      // Step any active Car Controller vehicles
+      const hasActiveCar = eng.carRuntime.hasActiveCar(eng.gameObjects);
+      if (hasActiveCar) {
+        eng.carRuntime.stepAll({
+          dt,
+          keys,
+          gameObjects: eng.gameObjects,
+        });
       }
 
-      if (keys['key_w'] || keys['key_z'] || keys['ArrowUp']) cam.position.addScaledVector(_forward, speed);
-      if (keys['key_s'] || keys['ArrowDown']) cam.position.addScaledVector(_forward, -speed);
-      if (keys['key_d'] || keys['ArrowRight']) cam.position.addScaledVector(_right, speed);
-      if (keys['key_a'] || keys['key_q'] || keys['ArrowLeft']) cam.position.addScaledVector(_right, -speed);
-
-      if (camGo.meta.controlMode === 'free') {
-        if (keys['Space']) cam.position.y += speed;
-        if (keys['ShiftLeft'] || keys['ShiftRight']) cam.position.y -= speed;
-      }
-
-      // Physics Collider resolution (Box Collider & Mesh Collider)
-      const phys = resolvePlayerCollisions(
-        cam.position,
-        0.55,
-        eng.gameObjects,
-        camGo.id,
-        eng.playState.activeTriggers
+      // Step Camera TPS smooth target tracking if assigned
+      const activeTps = eng.cameraTpsRuntime.getActiveTpsComponent(camGo);
+      const tpsControlling = Boolean(
+        activeTps &&
+          activeTps.targetGoId &&
+          eng.cameraTpsRuntime.stepCamera({
+            dt,
+            camGo,
+            tps: activeTps,
+            gameObjects: eng.gameObjects,
+            targetSpeedKmh: eng.carRuntime.getSpeedKmh(activeTps.targetGoId),
+            isMouseDragging: eng.playState.isLooking,
+          })
       );
 
-      for (const entered of phys.enteredTriggers) {
-        const msg = `[Trigger] Entré dans "${entered.goName}" (${entered.colliderKind})`;
-        logConsole(msg, 'ok');
-        setActiveTriggerBanner(msg);
-      }
-      for (const exited of phys.exitedTriggers) {
-        logConsole(`[Trigger] Sorti de "${exited.goName}"`);
-        if (eng.playState.activeTriggers.size === 0) {
-          setActiveTriggerBanner(null);
-        }
-      }
+      if (!tpsControlling) {
+        _camEuler.set(eng.playState.pitch, eng.playState.yaw, 0, 'YXZ');
+        cam.quaternion.setFromEuler(_camEuler);
 
-      if (camGo.meta.controlMode === 'fps_terrain') {
-        let floorY: number | null = phys.supportedY;
-        const terrains = eng.gameObjects
-          .filter((g) => g.type === 'terrain' && g.active)
-          .map((g) => g.object3D);
-        if (terrains.length > 0) {
-          _downRayOrigin.set(cam.position.x, cam.position.y + 50, cam.position.z);
-          _raycaster.set(_downRayOrigin, _downRayDir);
-          _raycaster.near = 0;
-          _raycaster.far = 200;
-          const hits = _raycaster.intersectObjects(terrains, false);
-          if (hits.length > 0) {
-            const terrainY = hits[0].point.y + 1.8;
-            floorY = floorY === null ? terrainY : Math.max(floorY, terrainY);
+        if (!hasActiveCar) {
+          _forward.set(0, 0, -1).applyQuaternion(cam.quaternion);
+          _right.set(1, 0, 0).applyQuaternion(cam.quaternion);
+
+          if (camGo.meta.controlMode === 'fps_terrain') {
+            _forward.y = 0;
+            if (_forward.lengthSq() > 0) _forward.normalize();
+            _right.y = 0;
+            if (_right.lengthSq() > 0) _right.normalize();
           }
-        }
-        if (floorY !== null) {
-          cam.position.y = THREE.MathUtils.lerp(cam.position.y, floorY, 0.2);
+
+          if (keys['key_w'] || keys['key_z'] || keys['ArrowUp']) cam.position.addScaledVector(_forward, speed);
+          if (keys['key_s'] || keys['ArrowDown']) cam.position.addScaledVector(_forward, -speed);
+          if (keys['key_d'] || keys['ArrowRight']) cam.position.addScaledVector(_right, speed);
+          if (keys['key_a'] || keys['key_q'] || keys['ArrowLeft']) cam.position.addScaledVector(_right, -speed);
+
+          if (camGo.meta.controlMode === 'free') {
+            if (keys['Space']) cam.position.y += speed;
+            if (keys['ShiftLeft'] || keys['ShiftRight']) cam.position.y -= speed;
+          }
+
+          // Physics Collider resolution (Box Collider & Mesh Collider)
+          const phys = resolvePlayerCollisions(
+            cam.position,
+            0.55,
+            eng.gameObjects,
+            camGo.id,
+            eng.playState.activeTriggers
+          );
+
+          for (const entered of phys.enteredTriggers) {
+            const msg = `[Trigger] Entré dans "${entered.goName}" (${entered.colliderKind})`;
+            logConsole(msg, 'ok');
+            setActiveTriggerBanner(msg);
+          }
+          for (const exited of phys.exitedTriggers) {
+            logConsole(`[Trigger] Sorti de "${exited.goName}"`);
+            if (eng.playState.activeTriggers.size === 0) {
+              setActiveTriggerBanner(null);
+            }
+          }
+
+          if (camGo.meta.controlMode === 'fps_terrain') {
+            let floorY: number | null = phys.supportedY;
+            const terrains = eng.gameObjects
+              .filter((g) => g.type === 'terrain' && g.active)
+              .map((g) => g.object3D);
+            if (terrains.length > 0) {
+              _downRayOrigin.set(cam.position.x, cam.position.y + 50, cam.position.z);
+              _raycaster.set(_downRayOrigin, _downRayDir);
+              _raycaster.near = 0;
+              _raycaster.far = 200;
+              const hits = _raycaster.intersectObjects(terrains, false);
+              if (hits.length > 0) {
+                const terrainY = hits[0].point.y + 1.8;
+                floorY = floorY === null ? terrainY : Math.max(floorY, terrainY);
+              }
+            }
+            if (floorY !== null) {
+              cam.position.y = THREE.MathUtils.lerp(cam.position.y, floorY, 0.2);
+            }
+          }
         }
       }
       updateFollowingSunLights(eng.gameObjects, cam as THREE.Camera);
@@ -3323,6 +7389,9 @@ export default function App() {
             eng.selectedIds,
             eng.selectedId
           );
+          if (eng.editMode.active && eng.editMode.targetMesh && eng.editMode.visuals) {
+            eng.editMode.visuals.syncTransform(eng.editMode.targetMesh);
+          }
 
           renderer.setScissorTest(false);
           renderer.setViewport(0, 0, w, h);
@@ -3344,11 +7413,17 @@ export default function App() {
             const pipW = 220;
             const pipH = 135;
             const pad = 12;
+            const prevCamAspect = sel.object3D.aspect;
 
             editorOnlyGroup.visible = false;
             gizmoHelper.visible = false;
             if (sel.meta.visualGroup) sel.meta.visualGroup.visible = false;
             eng.gameObjects.forEach((g) => disposeColliderVisualizers(g.object3D));
+
+            sel.object3D.aspect = pipW / pipH;
+            sel.object3D.updateProjectionMatrix();
+            sel.object3D.updateMatrixWorld(true);
+            volumeRuntime.syncCameraFrame(activeVolume, sel.object3D, activeSun);
 
             renderer.setScissorTest(true);
             renderer.setScissor(w - pipW - pad, pad, pipW, pipH);
@@ -3356,6 +7431,10 @@ export default function App() {
             renderer.clearDepth();
             renderer.render(scene, sel.object3D);
             renderer.setScissorTest(false);
+
+            sel.object3D.aspect = prevCamAspect;
+            sel.object3D.updateProjectionMatrix();
+            volumeRuntime.syncCameraFrame(activeVolume, activeCam, activeSun);
 
             editorOnlyGroup.visible = true;
             gizmoHelper.visible = true;
@@ -3366,9 +7445,15 @@ export default function App() {
           updatePlayMode(dt);
           const camGo = eng.gameObjects.find((g) => g.id === eng.playState.activeCameraId);
           if (camGo && camGo.object3D instanceof THREE.PerspectiveCamera) {
+            const targetAspect = w / h;
+            if (Math.abs(camGo.object3D.aspect - targetAspect) > 1e-4) {
+              camGo.object3D.aspect = targetAspect;
+              camGo.object3D.updateProjectionMatrix();
+            }
+            camGo.object3D.updateMatrixWorld(true);
             renderer.setScissorTest(false);
             renderer.setViewport(0, 0, w, h);
-            const activeVolume = getActiveVolumeProfile(eng.gameObjects);
+            const activeVolume = getActiveVolumeProfile(eng.gameObjects, camGo.id);
             const activeSunObject = eng.gameObjects.find(
               (g) => g.active && g.type === 'light' && g.object3D instanceof THREE.DirectionalLight
             );
@@ -3399,6 +7484,7 @@ export default function App() {
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
+      renderer.domElement.removeEventListener('wheel', onWheelEditModal, true);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('pointermove', onPointerMove);
@@ -3407,6 +7493,10 @@ export default function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('nova-undo', onUndoEvent);
       window.removeEventListener('nova-redo', onRedoEvent);
+      editVisuals.dispose();
+      eng.editMode.visuals = null;
+      eng.multiSelectPivot = null;
+      eng.multiSelectDrag = null;
       outlineManager.dispose();
       eng.outlineManager = null;
       volumeRuntime.dispose();
@@ -3415,31 +7505,59 @@ export default function App() {
     };
   }, [
     applySelectionState,
+    applyTransformToSelected,
+    cancelEditModal,
+    commitPolyMeshToGeometry,
+    confirmEditModal,
     createDirectionalLight,
     createGameCamera,
     createNeighborTerrain,
     createPrimitive,
     createTerrain,
     deleteGameObjects,
+    exitEditMode,
+    findEditableMeshForGo,
     focusSelectedObject,
+    handleEditAction,
+    handleEditAdjustModalCount,
+    handleEditDeselectAll,
+    handleEditDuplicate,
+    handleEditFill,
+    handleEditHide,
+    handleEditSelectAll,
+    handleEditUnhideAll,
+    hideSelectedObjects,
+    hideUnselectedObjects,
     logConsole,
+    pruneEditSelectionSets,
     pushUndoSnapshot,
     refreshAllColliderVisualizers,
     selectGameObject,
+    setEditSelectionModeHandler,
     setEditorTool,
+    startEditModalTool,
     stopGame,
     syncCameraEditorVisibility,
+    syncEditStatsAndPivot,
     syncMouseButtonsForControls,
+    syncObjectTransformGizmo,
     syncReactObjects,
     syncTerrainNeighborVisuals,
     syncUndoFlags,
+    toggleEditMode,
+    toggleEditXray,
     toggleGizmoSpace,
+    unhideAllObjects,
+    updateEditModalTool,
     updateOrthoCameraProjection,
   ]);
 
   // Inspector & Component Handlers
   const selectedObjects = objects.filter((g) => selectedIds.includes(g.id));
   const selectedObject = objects.find((g) => g.id === selectedId) || null;
+  const inspectedMaterial = selectedMaterialId
+    ? materialAssets.find((m) => m.id === selectedMaterialId) || null
+    : null;
   const assignableSelectionCount = selectedObjects.filter(
     (gameObject) => gameObject.type === 'mesh' || gameObject.type === 'model'
   ).length;
@@ -3566,6 +7684,9 @@ export default function App() {
       }
       syncTerrainNeighborVisuals();
     }
+    if (eng.selectedIds.length >= 1 && !eng.editMode.active) {
+      syncObjectTransformGizmo();
+    }
     setTransformRevision((r) => r + 1);
   };
 
@@ -3689,12 +7810,15 @@ export default function App() {
   };
 
 
-  const handleCreateMaterialAsset = () => {
+  const handleCreateMaterialAsset = (folderId?: string | null) => {
     const eng = engineRef.current;
     const material = createDefaultMaterialAsset(`Matériau ${eng.materials.length + 1}`);
+    material.folderId = folderId !== undefined ? folderId : (eng.currentFolderId ?? null);
     eng.materials = [...eng.materials, material];
     setMaterialAssets([...eng.materials]);
+    setSelectedAssetIds([material.id]);
     setSelectedMaterialId(material.id);
+    setBottomTab('assets');
     logConsole(`Matériau créé : "${material.name}"`, 'ok');
   };
 
@@ -3736,14 +7860,61 @@ export default function App() {
       });
     }
     setMaterialAssets([...eng.materials]);
-    setSelectedMaterialId((current) => current === id ? null : current);
+    setSelectedAssetIds((prev) => prev.filter((x) => x !== id));
+    setSelectedMaterialId((current) => (current === id ? null : current));
     syncReactObjects();
-    logConsole('Matériau retiré de la bibliothèque. Les objets gardent leur apparence actuelle.', 'info');
+    logConsole('Matériau retiré des Assets. Les objets gardent leur apparence actuelle.', 'info');
   };
 
-  const handleAssignMaterialAssetToSelection = () => {
+  const handleAssignMaterialAssetToObject = (goId: number, materialId: string) => {
     const eng = engineRef.current;
-    const material = eng.materials.find((item) => item.id === selectedMaterialId);
+    const material = eng.materials.find((item) => item.id === materialId);
+    const go = eng.gameObjects.find((g) => g.id === goId);
+    if (!material || !go || (go.type !== 'mesh' && go.type !== 'model')) {
+      logConsole('Sélectionne ou dépose le matériau sur un objet 3D (mesh ou modèle).', 'warn');
+      return;
+    }
+    recordUndoBefore(`Assigner matériau "${material.name}"`);
+    const applied = applyMaterialAssetToGameObject(go, material, eng.textures);
+    syncReactObjects();
+    setTransformRevision((revision) => revision + 1);
+    logConsole(
+      `Matériau "${material.name}" assigné à "${go.name}" (${applied} maillage(s)).`,
+      'ok'
+    );
+  };
+
+  const handleDetachMaterialAssetFromObject = (goId: number) => {
+    const eng = engineRef.current;
+    const go = eng.gameObjects.find((g) => g.id === goId);
+    if (!go || !go.meta.materialId) return;
+    recordUndoBefore('Passer en matériau local');
+    go.meta.materialId = null;
+    go.object3D.traverse((child) => {
+      if (!(child instanceof THREE.Mesh) || child.userData.editorOnly) return;
+      if (Array.isArray(child.material)) {
+        child.material = child.material.map((m) => {
+          const cloned = m.clone();
+          delete cloned.userData.materialAssetId;
+          delete cloned.userData.materialAssetName;
+          return cloned;
+        });
+      } else if (child.material) {
+        const cloned = child.material.clone();
+        delete cloned.userData.materialAssetId;
+        delete cloned.userData.materialAssetName;
+        child.material = cloned;
+      }
+    });
+    syncReactObjects();
+    setTransformRevision((revision) => revision + 1);
+    logConsole(`"${go.name}" utilise maintenant un matériau local.`, 'info');
+  };
+
+  const handleAssignMaterialAssetToSelection = (materialIdOverride?: string) => {
+    const eng = engineRef.current;
+    const targetMatId = materialIdOverride ?? selectedMaterialId;
+    const material = eng.materials.find((item) => item.id === targetMatId);
     if (!material) return;
 
     const targets = eng.gameObjects.filter(
@@ -3810,6 +7981,7 @@ export default function App() {
     );
     stitchNeighborsToModifiedTerrain(go, eng.gameObjects);
     refreshAllColliderVisualizers();
+    if (!eng.editMode.active) syncObjectTransformGizmo();
     logConsole('Relief du terrain régénéré (voisins raccordés)', 'ok');
   };
 
@@ -3821,6 +7993,7 @@ export default function App() {
     flattenTerrainToHeight(go, 0);
     stitchNeighborsToModifiedTerrain(go, eng.gameObjects);
     refreshAllColliderVisualizers();
+    if (!eng.editMode.active) syncObjectTransformGizmo();
     logConsole('Terrain aplati (Y = 0) et raccordé aux voisins');
   };
 
@@ -3834,6 +8007,7 @@ export default function App() {
     flattenTerrainToHeight(go, heightY);
     stitchNeighborsToModifiedTerrain(go, eng.gameObjects);
     refreshAllColliderVisualizers();
+    if (!eng.editMode.active) syncObjectTransformGizmo();
     logConsole(`Terrain aplati à Y = ${heightY.toFixed(2)} et raccordé aux voisins`, 'ok');
   };
 
@@ -3879,10 +8053,7 @@ export default function App() {
       }
     } else {
       if (eng.terrainBrushGroup) eng.terrainBrushGroup.group.visible = false;
-      if (eng.editorTool !== 'hand' && eng.selectedIds.length === 1) {
-        const sel = eng.gameObjects.find((g) => g.id === eng.selectedId);
-        if (sel) eng.transformControls?.attach(sel.object3D);
-      }
+      syncObjectTransformGizmo();
     }
     syncTerrainNeighborVisuals();
   };
@@ -3967,24 +8138,50 @@ export default function App() {
       logConsole(`Cet objet possède déjà un Volume Profile.`, 'warn');
       return;
     }
+    if (
+      kind === 'car_controller' &&
+      go.components.some((component) => component.kind === 'car_controller')
+    ) {
+      logConsole(`Cet objet possède déjà un Car Controller.`, 'warn');
+      return;
+    }
+    if (
+      kind === 'camera_tps' &&
+      go.components.some((component) => component.kind === 'camera_tps')
+    ) {
+      logConsole(`Cet objet possède déjà une Camera TPS.`, 'warn');
+      return;
+    }
 
     const label =
       kind === 'box_collider'
         ? 'Box Collider'
         : kind === 'mesh_collider'
           ? 'Mesh Collider'
-          : 'Volume Profile';
+          : kind === 'car_controller'
+            ? 'Car Controller'
+            : kind === 'camera_tps'
+              ? 'Camera TPS'
+              : 'Volume Profile';
     recordUndoBefore(`Ajouter ${label}`);
 
-    const newComp: EngineComponent =
-      kind === 'volume_profile'
-        ? createDefaultVolumeProfileComponent()
-        : kind === 'box_collider'
-          ? createBoxColliderComponent(go.object3D)
-          : createMeshColliderComponent(go.object3D);
+    let newComp: EngineComponent;
+    if (kind === 'volume_profile') {
+      newComp = createDefaultVolumeProfileComponent();
+    } else if (kind === 'car_controller') {
+      const carComp = createDefaultCarControllerComponent();
+      const detected = autoDetectCarWheels(go, eng.gameObjects);
+      newComp = { ...carComp, ...detected };
+    } else if (kind === 'camera_tps') {
+      newComp = createDefaultCameraTpsComponent();
+    } else if (kind === 'box_collider') {
+      newComp = createBoxColliderComponent(go.object3D);
+    } else {
+      newComp = createMeshColliderComponent(go.object3D);
+    }
 
     go.components = [...go.components, newComp];
-    if (kind !== 'volume_profile' && !eng.showColliders) {
+    if (kind !== 'volume_profile' && kind !== 'camera_tps' && !eng.showColliders) {
       eng.showColliders = true;
       setShowColliders(true);
     }
@@ -4009,14 +8206,8 @@ export default function App() {
         eng.showColliders = true;
         setShowColliders(true);
       }
-    } else if (
-      !eng.isPlaying &&
-      eng.editorTool !== 'hand' &&
-      eng.selectedIds.length === 1 &&
-      eng.selectedId === goId
-    ) {
-      const sel = eng.gameObjects.find((g) => g.id === goId);
-      if (sel) eng.transformControls?.attach(sel.object3D);
+    } else {
+      syncObjectTransformGizmo();
     }
 
     refreshAllColliderVisualizers();
@@ -4036,9 +8227,7 @@ export default function App() {
       eng.editingCollider = null;
       eng.colliderDrag = null;
       setEditingCollider(null);
-      if (!eng.isPlaying && eng.editorTool !== 'hand' && eng.selectedIds.length === 1) {
-        eng.transformControls?.attach(go.object3D);
-      }
+      syncObjectTransformGizmo();
     }
     refreshAllColliderVisualizers();
     syncReactObjects();
@@ -4070,22 +8259,22 @@ export default function App() {
       eng.editingCollider = null;
       eng.colliderDrag = null;
       setEditingCollider(null);
-      if (!eng.isPlaying && eng.editorTool !== 'hand' && eng.selectedIds.length === 1) {
-        eng.transformControls?.attach(go.object3D);
-      }
+      syncObjectTransformGizmo();
     }
     refreshAllColliderVisualizers();
     syncReactObjects();
     if (target) {
-      logConsole(
-        `Composant supprimé de "${go.name}" : ${
-          target.kind === 'volume_profile'
-            ? 'Volume Profile'
-            : target.kind === 'box_collider'
-              ? 'Box Collider'
-              : 'Mesh Collider'
-        }`
-      );
+      const targetLabel =
+        target.kind === 'volume_profile'
+          ? 'Volume Profile'
+          : target.kind === 'car_controller'
+            ? 'Car Controller'
+            : target.kind === 'camera_tps'
+              ? 'Camera TPS'
+              : target.kind === 'box_collider'
+                ? 'Box Collider'
+                : 'Mesh Collider';
+      logConsole(`Composant supprimé de "${go.name}" : ${targetLabel}`);
     }
   };
 
@@ -4137,6 +8326,9 @@ export default function App() {
     eng.textures = eng.textures.map((t) =>
       t.folderId === folderId ? { ...t, folderId: fallbackParent } : t
     );
+    eng.materials = eng.materials.map((m) =>
+      m.folderId === folderId ? { ...m, folderId: fallbackParent } : m
+    );
 
     if (eng.currentFolderId === folderId) {
       eng.currentFolderId = fallbackParent;
@@ -4146,6 +8338,7 @@ export default function App() {
     setAssetFolders(eng.assetFolders);
     setModels([...eng.models]);
     setTextures([...eng.textures]);
+    setMaterialAssets([...eng.materials]);
     logConsole(`Dossier "${target.name}" supprimé (contenu déplacé vers le parent)`);
   };
 
@@ -4185,10 +8378,14 @@ export default function App() {
     eng.textures = eng.textures.map((t) =>
       idSet.has(t.id) ? { ...t, folderId: targetFolderId } : t
     );
+    eng.materials = eng.materials.map((m) =>
+      idSet.has(m.id) ? { ...m, folderId: targetFolderId } : m
+    );
 
     setAssetFolders(eng.assetFolders);
     setModels([...eng.models]);
     setTextures([...eng.textures]);
+    setMaterialAssets([...eng.materials]);
   };
 
   const handleDeleteModelAsset = (id: string) => {
@@ -4232,14 +8429,35 @@ export default function App() {
           ? { ...t, folderId: eng.currentFolderId }
           : t
       );
+      eng.materials = eng.materials.map((m) =>
+        m.folderId && deletedFolderIds.has(m.folderId)
+          ? { ...m, folderId: eng.currentFolderId }
+          : m
+      );
     }
+
+    const removedMatIds = eng.materials.filter((m) => delSet.has(m.id)).map((m) => m.id);
+    removedMatIds.forEach((matId) => {
+      for (const go of eng.gameObjects) {
+        if (go.meta.materialId === matId) {
+          go.meta.materialId = null;
+        }
+      }
+    });
 
     eng.models = eng.models.filter((m) => !delSet.has(m.id));
     eng.textures = eng.textures.filter((t) => !delSet.has(t.id));
+    eng.materials = eng.materials.filter((m) => !delSet.has(m.id));
+
+    if (selectedMaterialId && delSet.has(selectedMaterialId)) {
+      setSelectedMaterialId(null);
+    }
 
     setAssetFolders(eng.assetFolders);
     setModels([...eng.models]);
     setTextures([...eng.textures]);
+    setMaterialAssets([...eng.materials]);
+    syncReactObjects();
     logConsole(`${selectedAssetIds.length} élément(s) supprimé(s) des Assets`);
     setSelectedAssetIds([]);
   };
@@ -4290,6 +8508,7 @@ export default function App() {
       }
 
       // 1. Clear current editor state & scene GameObjects
+      if (eng.editMode.active) exitEditMode();
       eng.suppressUndo = true;
       eng.undoStack = [];
       eng.redoStack = [];
@@ -4335,7 +8554,7 @@ export default function App() {
         ...material,
       }));
       setMaterialAssets([...eng.materials]);
-      setSelectedMaterialId(eng.materials[0]?.id ?? null);
+      setSelectedMaterialId(null);
 
       // 3. Restore Asset Folders
       eng.assetFolders = (project.assetFolders || []).map((f) => ({ ...f }));
@@ -4441,8 +8660,8 @@ export default function App() {
           const cam = new THREE.PerspectiveCamera(
             sgo.meta?.fov ?? 60,
             aspect,
-            sgo.meta?.near ?? 0.2,
-            sgo.meta?.far ?? 500
+            sgo.meta?.near ?? 0.1,
+            sgo.meta?.far ?? 1000
           );
           const visualGroup = new THREE.Group();
           visualGroup.userData.editorOnly = true;
@@ -4640,7 +8859,7 @@ export default function App() {
   const raycastViewportTarget = (
     clientX: number,
     clientY: number,
-    mode: 'model' | 'texture'
+    mode: 'model' | 'texture' | 'material'
   ): {
     point: THREE.Vector3;
     hitGameObject: GameObjectData | null;
@@ -4659,6 +8878,9 @@ export default function App() {
     const targets = eng.gameObjects
       .filter((g) => {
         if (g.parentId || !g.active) return false;
+        if (mode === 'material') {
+          return g.type === 'mesh' || g.type === 'model';
+        }
         if (mode === 'texture') {
           return ['mesh', 'terrain', 'model'].includes(g.type);
         }
@@ -4749,10 +8971,11 @@ export default function App() {
   return (
     <div className="h-screen w-screen flex flex-col bg-[#16171a] text-[#e4e4e7] text-xs overflow-hidden">
       {/* TOP TOOLBAR */}
-      <header className="h-11 bg-[#22252a] border-b border-[#32363f] flex items-center justify-between px-3 gap-2 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="font-bold text-[13px] tracking-wide text-blue-400 mr-1 flex items-center gap-1.5 whitespace-nowrap">
-            <Zap className="w-4 h-4 text-blue-400" />
+      <header className="h-11 bg-[#22252a] border-b border-[#32363f] flex items-center justify-between px-2.5 gap-1.5 shrink-0 overflow-hidden">
+        {/* Left: Brand & Project */}
+        <div className="flex items-center gap-1 min-w-0 shrink-0">
+          <div className="font-bold text-[12.5px] tracking-wide text-blue-400 mr-1 flex items-center gap-1 whitespace-nowrap">
+            <Zap className="w-4 h-4 text-blue-400 shrink-0" />
             <span>NOVA ENGINE</span>
           </div>
 
@@ -4761,7 +8984,7 @@ export default function App() {
             value={projectName}
             onChange={(e) => setProjectName(e.target.value)}
             title="Nom du projet"
-            className="w-28 bg-[#15171b] border border-[#353942] rounded px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-blue-500"
+            className="w-20 xl:w-24 bg-[#15171b] border border-[#353942] rounded px-1.5 py-1 text-[11px] text-zinc-100 outline-none focus:border-blue-500"
           />
 
           <button
@@ -4769,18 +8992,22 @@ export default function App() {
             onClick={handleSaveProject}
             disabled={projectBusy !== null}
             title="Sauvegarder le projet complet sur votre disque local (.nova3d)"
-            className="px-2 py-1 rounded border bg-[#263244] border-[#3d5270] hover:bg-[#314158] text-sky-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
+            className="px-1.5 2xl:px-2 py-1 rounded border bg-[#263244] border-[#3d5270] hover:bg-[#314158] text-sky-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap disabled:opacity-50"
           >
-            <Save className="w-3.5 h-3.5" />
-            <span>{projectBusy === 'save' ? 'Sauvegarde...' : 'Sauvegarder'}</span>
+            <Save className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">
+              {projectBusy === 'save' ? 'Sauv...' : 'Sauvegarder'}
+            </span>
           </button>
 
           <label
             title="Localiser et ouvrir un projet sauvegardé (.nova3d / .json) depuis votre disque"
-            className="px-2 py-1 rounded border bg-[#2c3037] border-[#3d424d] hover:bg-[#363b44] text-zinc-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            className="px-1.5 2xl:px-2 py-1 rounded border bg-[#2c3037] border-[#3d424d] hover:bg-[#363b44] text-zinc-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
-            <span>{projectBusy === 'load' ? 'Chargement...' : 'Ouvrir'}</span>
+            <FolderOpen className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="hidden 2xl:inline">
+              {projectBusy === 'load' ? 'Charg...' : 'Ouvrir'}
+            </span>
             <input
               type="file"
               accept=".nova3d,.json"
@@ -4798,114 +9025,168 @@ export default function App() {
             disabled={!canUndo}
             onClick={() => window.dispatchEvent(new CustomEvent('nova-undo'))}
             title="Annuler la dernière action (Ctrl+Z)"
-            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors ${
+            className={`px-1.5 2xl:px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap transition-colors ${
               canUndo
                 ? 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44] cursor-pointer'
                 : 'bg-[#212429] border-[#2e323a] text-zinc-500 cursor-not-allowed'
             }`}
           >
-            <Undo2 className="w-3.5 h-3.5" />
-            <span>Undo</span>
+            <Undo2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">Undo</span>
           </button>
+        </div>
 
-          <div className="w-px h-5 bg-[#353942] mx-1" />
+        {/* Center: Transform Tools + View / Mode */}
+        <div className="flex items-center gap-1 min-w-0">
+          <div className="flex items-center bg-[#17191d] border border-[#32363f] rounded p-0.5 gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setEditorTool('hand')}
+              title="Navigation Main / Pan (Q)"
+              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                editorTool === 'hand'
+                  ? 'bg-blue-600 text-white font-medium'
+                  : 'text-zinc-300 hover:bg-[#2a2e36]'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline">Main</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorTool('translate')}
+              title="Déplacer (W)"
+              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                editorTool === 'translate'
+                  ? 'bg-blue-600 text-white font-medium'
+                  : 'text-zinc-300 hover:bg-[#2a2e36]'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline 2xl:hidden">Dépl.</span>
+              <span className="hidden 2xl:inline">Déplacer</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorTool('rotate')}
+              title="Rotation (E)"
+              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                editorTool === 'rotate'
+                  ? 'bg-blue-600 text-white font-medium'
+                  : 'text-zinc-300 hover:bg-[#2a2e36]'
+              }`}
+            >
+              <RotateCw className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline 2xl:hidden">Rot.</span>
+              <span className="hidden 2xl:inline">Rotation</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditorTool('scale')}
+              title="Échelle (R)"
+              className={`px-1.5 py-0.5 rounded text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                editorTool === 'scale'
+                  ? 'bg-blue-600 text-white font-medium'
+                  : 'text-zinc-300 hover:bg-[#2a2e36]'
+              }`}
+            >
+              <Scale className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline 2xl:hidden">Éch.</span>
+              <span className="hidden 2xl:inline">Échelle</span>
+            </button>
+          </div>
 
-          <button
-            type="button"
-            onClick={() => setEditorTool('hand')}
-            title="Navigation Main / Pan (Q)"
-            className={`px-2 py-1 rounded border text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-              editorTool === 'hand'
-                ? 'bg-blue-600 border-blue-400 text-white'
-                : 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44]'
-            }`}
-          >
-            <Hand className="w-3.5 h-3.5" />
-            <span>Main</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setEditorTool('translate')}
-            title="Déplacer (W)"
-            className={`px-2 py-1 rounded border text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-              editorTool === 'translate'
-                ? 'bg-blue-600 border-blue-400 text-white'
-                : 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44]'
-            }`}
-          >
-            <Move className="w-3.5 h-3.5" />
-            <span>Déplacer</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setEditorTool('rotate')}
-            title="Rotation (E)"
-            className={`px-2 py-1 rounded border text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-              editorTool === 'rotate'
-                ? 'bg-blue-600 border-blue-400 text-white'
-                : 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44]'
-            }`}
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-            <span>Rotation</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setEditorTool('scale')}
-            title="Échelle (R)"
-            className={`px-2 py-1 rounded border text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
-              editorTool === 'scale'
-                ? 'bg-blue-600 border-blue-400 text-white'
-                : 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44]'
-            }`}
-          >
-            <Scale className="w-3.5 h-3.5" />
-            <span>Échelle</span>
-          </button>
           <button
             type="button"
             onClick={toggleGizmoSpace}
             title="Espace World / Local (X)"
-            className="px-2 py-1 rounded border bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44] text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            className="px-1.5 py-1 rounded border bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44] text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Globe className="w-3.5 h-3.5 text-zinc-400" />
+            <Globe className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
             <span>{gizmoSpace === 'world' ? 'World' : 'Local'}</span>
           </button>
+
           <button
             type="button"
             onClick={focusSelectedObject}
             title="Centrer sur la sélection (F)"
-            className="px-2 py-1 rounded border bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44] text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            className="px-1.5 py-1 rounded border bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44] text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
           >
-            <Crosshair className="w-3.5 h-3.5 text-zinc-400" />
-            <span>Focus</span>
+            <Crosshair className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <span className="hidden lg:inline">Focus</span>
           </button>
+
           <button
             type="button"
             onClick={handleToggleShowColliders}
             title="Afficher / Masquer les Physics Colliders"
-            className={`px-2 py-1 rounded border text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+            className={`px-1.5 py-1 rounded border text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
               showColliders
                 ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
                 : 'bg-[#2c3037] border-[#3d424d] text-zinc-400 hover:bg-[#363b44]'
             }`}
           >
             {showColliders ? (
-              <Eye className="w-3.5 h-3.5" />
+              <Eye className="w-3.5 h-3.5 shrink-0" />
             ) : (
-              <EyeOff className="w-3.5 h-3.5" />
+              <EyeOff className="w-3.5 h-3.5 shrink-0" />
             )}
-            <span>Colliders</span>
+            <span className="hidden lg:inline">Colliders</span>
           </button>
 
-          <div className="w-px h-5 bg-[#353942] mx-1" />
+          <button
+            type="button"
+            disabled={
+              isPlaying ||
+              (!editModeActive &&
+                (!selectedObject ||
+                  (selectedObject.type !== 'mesh' && selectedObject.type !== 'model')))
+            }
+            onClick={toggleEditMode}
+            title="Activer / Quitter le Mode Édition 3D (Tab)"
+            className={`px-2 py-1 rounded border text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+              editModeActive
+                ? 'bg-amber-600 border-amber-400 text-white cursor-pointer'
+                : !selectedObject ||
+                    (selectedObject.type !== 'mesh' && selectedObject.type !== 'model')
+                  ? 'bg-[#212429] border-[#2e323a] text-zinc-500 cursor-not-allowed'
+                  : 'bg-[#2c3037] border-[#3d424d] text-amber-300 hover:bg-[#363b44] cursor-pointer'
+            }`}
+          >
+            <PenTool className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">
+              {editModeActive ? 'Mode Objet (Tab)' : 'Mode Édition (Tab)'}
+            </span>
+            <span className="2xl:hidden">{editModeActive ? 'Objet' : 'Édition'}</span>
+          </button>
 
           <label
-            title="Importer des modèles .FBX / .OBJ directement dans les Assets"
-            className="px-2.5 py-1 rounded border bg-blue-600 hover:bg-blue-500 border-blue-500 text-white text-[11.5px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+            title="Agrandir la fenêtre 3D en masquant les panneaux (Ctrl+Espace)"
+            className={`px-1.5 py-1 rounded border text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 select-none transition-colors ${
+              sceneExpanded
+                ? 'bg-sky-700/80 border-sky-400 text-white'
+                : 'bg-[#2c3037] border-[#3d424d] text-zinc-200 hover:bg-[#363b44]'
+            }`}
           >
-            <Package className="w-3.5 h-3.5" />
-            <span>Importer FBX / OBJ</span>
+            <input
+              type="checkbox"
+              checked={sceneExpanded}
+              onChange={(e) => setSceneExpanded(e.target.checked)}
+              className="accent-sky-400 cursor-pointer"
+            />
+            <span className="hidden 2xl:inline">Agrandir Scène</span>
+            <span className="2xl:hidden">Scène</span>
+          </label>
+        </div>
+
+        {/* Right: Import, Play, Export */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <label
+            title="Importer des modèles .FBX / .OBJ directement dans les Assets"
+            className="px-2 py-1 rounded border bg-blue-600 hover:bg-blue-500 border-blue-500 text-white text-[11px] font-medium flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Package className="w-3.5 h-3.5 shrink-0" />
+            <span>FBX / OBJ</span>
             <input
               type="file"
               accept=".fbx,.obj"
@@ -4919,28 +9200,30 @@ export default function App() {
               }}
             />
           </label>
-        </div>
 
-        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={toggleRunStop}
-            className={`px-4 py-1.5 rounded border font-semibold text-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+            className={`px-3 py-1 rounded border font-semibold text-[11.5px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
               isPlaying
                 ? 'bg-[#451a1a] border-red-500 text-red-200 hover:bg-[#5c2222]'
                 : 'bg-[#1a3324] border-emerald-500 text-emerald-200 hover:bg-[#234731]'
             }`}
           >
-            {isPlaying ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+            {isPlaying ? (
+              <Square className="w-3.5 h-3.5 fill-current" />
+            ) : (
+              <Play className="w-3.5 h-3.5 fill-current" />
+            )}
             <span>{isPlaying ? 'STOP' : 'RUN'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setIsExportOpen(true)}
-            className="px-3 py-1.5 rounded border bg-[#2a3140] border-[#465166] hover:bg-[#343d50] text-zinc-100 font-semibold text-[11.5px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+            className="px-2.5 py-1 rounded border bg-[#2a3140] border-[#465166] hover:bg-[#343d50] text-zinc-100 font-semibold text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
           >
-            <Download className="w-3.5 h-3.5 text-sky-400" />
+            <Download className="w-3.5 h-3.5 text-sky-400 shrink-0" />
             <span>Exporter</span>
           </button>
         </div>
@@ -4949,6 +9232,7 @@ export default function App() {
       {/* MAIN WORKSPACE */}
       <div className="flex-1 flex min-h-0">
         {/* LEFT: HIERARCHY */}
+        {!sceneExpanded && (
         <aside className="w-60 bg-[#1c1e22] border-r border-[#2f333b] flex flex-col shrink-0 min-h-0">
           <div className="h-7 bg-[#22252a] border-b border-[#2f333b] px-2 flex items-center justify-between text-[11px] font-semibold text-zinc-300 shrink-0">
             <div className="flex items-center gap-1.5">
@@ -4997,6 +9281,17 @@ export default function App() {
               return (
                 <div
                   key={go.id}
+                  draggable
+                  onDragStart={(e) => {
+                    e.stopPropagation();
+                    const payload: HierarchyDragPayload = {
+                      goId: go.id,
+                      name: go.name,
+                      type: go.type,
+                    };
+                    e.dataTransfer.setData(HIERARCHY_DRAG_MIME, JSON.stringify(payload));
+                    e.dataTransfer.effectAllowed = 'copyLink';
+                  }}
                   onClick={(e) => {
                     e.stopPropagation();
                     selectGameObject(go.id, {
@@ -5007,6 +9302,43 @@ export default function App() {
                   onDoubleClick={() => {
                     selectGameObject(go.id);
                     focusSelectedObject();
+                  }}
+                  onDragOver={(e) => {
+                    if (
+                      e.dataTransfer.types.includes(ASSET_DRAG_MIME) &&
+                      (draggingAssetKind === 'material' || draggingAssetKind === 'texture') &&
+                      ['mesh', 'model', 'terrain'].includes(go.type)
+                    ) {
+                      if (draggingAssetKind === 'material' && go.type === 'terrain') return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'copy';
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const rawInternal = e.dataTransfer.getData(ASSET_DRAG_MIME);
+                    if (!rawInternal) return;
+                    try {
+                      const payload = JSON.parse(rawInternal) as DraggedAssetPayload;
+                      if (payload.kind === 'material' && (go.type === 'mesh' || go.type === 'model')) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        handleAssignMaterialAssetToObject(go.id, payload.id);
+                        selectGameObject(go.id);
+                      } else if (
+                        payload.kind === 'texture' &&
+                        ['mesh', 'model', 'terrain'].includes(go.type)
+                      ) {
+                        const tex = engineRef.current.textures.find((t) => t.id === payload.id);
+                        if (tex) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          assignTextureToGameObject(go, tex);
+                          selectGameObject(go.id);
+                        }
+                      }
+                    } catch {
+                      // Ignore malformed payload
+                    }
                   }}
                   className={`flex items-center justify-between ${padClass} pr-2 py-1.5 rounded cursor-pointer mb-0.5 gap-1.5 ${
                     isSelected
@@ -5064,8 +9396,25 @@ export default function App() {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        handleToggleActive(go.id, !go.active);
+                      }}
+                      aria-label={go.active ? `Masquer ${go.name}` : `Afficher ${go.name}`}
+                      title={go.active ? 'Masquer (H)' : 'Afficher (Alt+H)'}
+                      className={`p-0.5 rounded cursor-pointer ${
+                        go.active
+                          ? 'text-zinc-400 hover:text-zinc-100 hover:bg-black/20'
+                          : 'text-amber-400 hover:text-amber-200 hover:bg-black/20'
+                      }`}
+                    >
+                      {go.active ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
                         deleteGameObject(go.id);
                       }}
+                      aria-label={`Supprimer ${go.name}`}
                       title="Supprimer"
                       className="p-0.5 rounded text-zinc-400 hover:text-red-300 hover:bg-black/20 cursor-pointer"
                     >
@@ -5077,6 +9426,7 @@ export default function App() {
             })}
           </div>
         </aside>
+        )}
 
         {/* CENTER: VIEWPORT & BOTTOM DOCK */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -5086,7 +9436,12 @@ export default function App() {
               e.preventDefault();
               const eng = engineRef.current;
               const dragged = eng.draggingAsset;
-              if (dragged && (dragged.kind === 'model' || dragged.kind === 'texture')) {
+              if (
+                dragged &&
+                (dragged.kind === 'model' ||
+                  dragged.kind === 'texture' ||
+                  dragged.kind === 'material')
+              ) {
                 e.dataTransfer.dropEffect = 'copy';
                 setIsDragOver(false);
                 const { point, hitGameObject } = raycastViewportTarget(
@@ -5107,6 +9462,13 @@ export default function App() {
                     selModelCount > 1
                       ? `Placer ${selModelCount} modèles en (${point.x.toFixed(1)}, ${point.y.toFixed(1)}, ${point.z.toFixed(1)})`
                       : `Placer "${mod?.name || 'Modèle'}" en (${point.x.toFixed(1)}, ${point.y.toFixed(1)}, ${point.z.toFixed(1)})`
+                  );
+                } else if (dragged.kind === 'material') {
+                  const mat = eng.materials.find((m) => m.id === dragged.id);
+                  setViewportDropHint(
+                    hitGameObject
+                      ? `Assigner "${mat?.name || 'Matériau'}" à "${hitGameObject.name}"`
+                      : 'Survolez un objet 3D pour assigner le matériau'
                   );
                 } else {
                   setViewportDropHint(
@@ -5136,6 +9498,7 @@ export default function App() {
               const eng = engineRef.current;
               setIsDragOver(false);
               setViewportDropHint(null);
+              setDraggingAssetKind(null);
               if (eng.dropPreviewMesh) {
                 eng.dropPreviewMesh.visible = false;
               }
@@ -5177,6 +9540,21 @@ export default function App() {
                           ? `${selectedMods.length} modèles placés dans la scène`
                           : `"${selectedMods[0].name}" placé dans la scène à (${point.x.toFixed(1)}, ${point.y.toFixed(1)}, ${point.z.toFixed(1)})`,
                         'ok'
+                      );
+                    }
+                  } else if (payload.kind === 'material') {
+                    const { hitGameObject } = raycastViewportTarget(
+                      e.clientX,
+                      e.clientY,
+                      'material'
+                    );
+                    if (hitGameObject) {
+                      handleAssignMaterialAssetToObject(hitGameObject.id, payload.id);
+                      selectGameObject(hitGameObject.id);
+                    } else {
+                      logConsole(
+                        'Déposez le matériau directement sur un objet 3D dans la scène.',
+                        'warn'
                       );
                     }
                   } else if (payload.kind === 'texture') {
@@ -5331,13 +9709,125 @@ export default function App() {
               </svg>
             )}
 
+            {/* Blender-style Edit Mode Toolbar & HUD */}
+            {!isPlaying && editModeActive && (
+              <EditModeToolbar
+                objectName={selectedObject?.name || 'Maillage'}
+                selectionMode={editSelectionMode}
+                xray={editXray}
+                stats={editStats}
+                activeModalTool={editModalTool}
+                modalHud={editModalHud}
+                popupMenu={editPopupMenu}
+                onChangeSelectionMode={setEditSelectionModeHandler}
+                onToggleXray={toggleEditXray}
+                onExitEditMode={exitEditMode}
+                onSelectAll={handleEditSelectAll}
+                onDeselectAll={handleEditDeselectAll}
+                onStartBoxSelect={() => startEditModalTool('box_select')}
+                onStartGrab={() => startEditModalTool('grab')}
+                onStartRotate={() => startEditModalTool('rotate')}
+                onStartScale={() => startEditModalTool('scale')}
+                onStartExtrude={(indiv) =>
+                  startEditModalTool(indiv ? 'extrude_individual' : 'extrude', {
+                    individual: indiv,
+                  })
+                }
+                onStartInset={() => startEditModalTool('inset')}
+                onStartLoopCut={() => startEditModalTool('loop_cut')}
+                onStartKnife={() => startEditModalTool('knife')}
+                onStartBevel={() => startEditModalTool('bevel')}
+                onSubdivide={handleEditSubdivide}
+                onFill={handleEditFill}
+                onBridge={handleEditBridge}
+                onDuplicate={handleEditDuplicate}
+                onOpenPopup={setEditPopupMenu}
+                onDeleteAction={handleEditDelete}
+                onMergeAction={handleEditMerge}
+                onUvUnwrapAction={handleEditUvUnwrap}
+                onMarkSeam={handleEditMarkSeam}
+                onConfirmKnife={confirmEditModal}
+                onCancelModal={cancelEditModal}
+                onAdjustModalCount={handleEditAdjustModalCount}
+              />
+            )}
+
+            {/* Blender-style Edit Mode Operator Panel (Adjust Last Operation) */}
+            {!isPlaying && editModeActive && !editModalHud && (
+              <EditOperatorPanel
+                operator={editLastOperator}
+                onChangeParams={handleEditOperatorParamsChange}
+                onDismiss={dismissEditOperatorPanel}
+              />
+            )}
+
+            {/* Blender-style Object Mode Apply Menu (Ctrl+A) */}
+            {!isPlaying && !editModeActive && objectApplyMenuOpen && (
+              <div
+                style={{
+                  left: objectApplyMenuPos ? `${objectApplyMenuPos.x}px` : '50%',
+                  top: objectApplyMenuPos ? `${objectApplyMenuPos.y}px` : '50%',
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                className="absolute z-30 w-56 bg-[#1b1e25] border border-[#3a3f4b] rounded shadow-xl py-1 text-[11px] text-zinc-200 select-none"
+              >
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 border-b border-[#2e333e] flex items-center justify-between">
+                  <span>Appliquer (Ctrl+A)</span>
+                  <span className="text-[9px] text-zinc-500">Échap</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => applyTransformToSelected('scale')}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-[#2a3140] flex items-center justify-between cursor-pointer"
+                >
+                  <span>Échelle (Scale)</span>
+                  <span className="text-[10px] text-zinc-400 font-mono-num">S</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTransformToSelected('rotation')}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-[#2a3140] flex items-center justify-between cursor-pointer"
+                >
+                  <span>Rotation</span>
+                  <span className="text-[10px] text-zinc-400 font-mono-num">R</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyTransformToSelected('location')}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-[#2a3140] flex items-center justify-between cursor-pointer"
+                >
+                  <span>Position (Location)</span>
+                  <span className="text-[10px] text-zinc-400 font-mono-num">L</span>
+                </button>
+                <div className="my-0.5 border-t border-[#2e333e]" />
+                <button
+                  type="button"
+                  onClick={() => applyTransformToSelected('all')}
+                  className="w-full px-2.5 py-1.5 text-left hover:bg-[#2a3140] flex items-center justify-between font-medium text-sky-300 cursor-pointer"
+                >
+                  <span>Toutes les transformations</span>
+                  <span className="text-[10px] text-zinc-400 font-mono-num">A</span>
+                </button>
+              </div>
+            )}
+
             {/* Top-right 3D Navigation Gizmo (X / Y / Z) & shortcuts hint */}
             {!isPlaying && (
               <>
                 <div className="hidden xl:block absolute top-2.5 right-[162px] bg-[#181a1f]/85 border border-[#32363f] px-2.5 py-1 rounded text-[10.5px] text-zinc-400 pointer-events-none z-10">
-                  <b className="text-zinc-200">Q</b> Main · <b className="text-zinc-200">W/E/R</b> Gizmo ·{' '}
-                  <b className="text-zinc-200">S</b> Échelle · <b className="text-zinc-200">Ctrl+Z</b> Undo ·{' '}
-                  <b className="text-zinc-200">F</b> Focus · <b className="text-zinc-200">Suppr</b> Effacer
+                  {editModeActive ? (
+                    <>
+                      <b className="text-amber-300">Tab</b> Objet · <b className="text-zinc-200">1/2/3</b> Mode ·{' '}
+                      <b className="text-zinc-200">G/R/S</b> Transf. · <b className="text-zinc-200">E</b> Extrude ·{' '}
+                      <b className="text-zinc-200">Ctrl+R / K</b> Cut · <b className="text-sky-300">U</b> UV
+                    </>
+                  ) : (
+                    <>
+                      <b className="text-zinc-200">Q</b> Main · <b className="text-zinc-200">W/E/R</b> Gizmo ·{' '}
+                      <b className="text-zinc-200">Tab</b> Éditer · <b className="text-zinc-200">S</b> Échelle ·{' '}
+                      <b className="text-zinc-200">Ctrl+Z</b> Undo · <b className="text-zinc-200">F</b> Focus
+                    </>
+                  )}
                 </div>
                 <SceneViewGizmo
                   gizmoRef={sceneGizmoRef}
@@ -5347,6 +9837,7 @@ export default function App() {
                   onSelectAxis={snapCameraToAxisView}
                   onToggleAxisPair={handleToggleAxisPair}
                   onReset3D={resetCameraTo3D}
+                  onOrbitDrag={handleGizmoOrbitDrag}
                 />
               </>
             )}
@@ -5393,6 +9884,7 @@ export default function App() {
           </div>
 
           {/* BOTTOM PANEL: ASSETS & CONSOLE */}
+          {!sceneExpanded && (
           <section className="h-52 bg-[#1c1e22] border-t border-[#2f333b] flex flex-col shrink-0 min-h-0">
             <div className="h-7 bg-[#22252a] border-b border-[#2f333b] px-2.5 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-1">
@@ -5427,8 +9919,10 @@ export default function App() {
                   folders={assetFolders}
                   models={models}
                   textures={textures}
+                  materials={materialAssets}
                   currentFolderId={currentFolderId}
                   selectedAssetIds={selectedAssetIds}
+                  inspectedMaterialId={selectedMaterialId}
                   onSelectAssets={setSelectedAssetIds}
                   onDeleteSelectedAssets={handleDeleteSelectedAssets}
                   onNavigateFolder={handleNavigateFolder}
@@ -5438,9 +9932,11 @@ export default function App() {
                   onMoveAssetToFolder={handleMoveAssetToFolder}
                   onDragAssetStart={(payload) => {
                     engineRef.current.draggingAsset = payload;
+                    setDraggingAssetKind(payload.kind);
                   }}
                   onDragAssetEnd={() => {
                     engineRef.current.draggingAsset = null;
+                    setDraggingAssetKind(null);
                     setViewportDropHint(null);
                     if (engineRef.current.dropPreviewMesh) {
                       engineRef.current.dropPreviewMesh.visible = false;
@@ -5448,6 +9944,8 @@ export default function App() {
                   }}
                   onImportModels={(files, folderId) => handleModelFiles(files, folderId)}
                   onImportTextures={(files, folderId) => handleTextureFiles(files, folderId)}
+                  onCreateMaterial={(folderId) => handleCreateMaterialAsset(folderId)}
+                  onSelectMaterial={(id) => setSelectedMaterialId(id)}
                   onTextureClick={(tex) => {
                     const go = engineRef.current.gameObjects.find(
                       (g) => g.id === engineRef.current.selectedId
@@ -5463,6 +9961,7 @@ export default function App() {
                   }}
                   onDeleteModelAsset={handleDeleteModelAsset}
                   onDeleteTextureAsset={handleDeleteTextureAsset}
+                  onDeleteMaterialAsset={handleDeleteMaterialAsset}
                 />
               ) : (
                 <div className="h-full overflow-y-auto p-2 flex flex-col gap-1 font-mono-num text-[11px]">
@@ -5486,13 +9985,17 @@ export default function App() {
               )}
             </div>
           </section>
+          )}
         </main>
 
         {/* RIGHT: INSPECTOR */}
+        {!sceneExpanded && (
         <aside className="w-80 bg-[#1c1e22] border-l border-[#2f333b] flex flex-col shrink-0 min-h-0">
           <div className="h-7 bg-[#22252a] border-b border-[#2f333b] px-2.5 flex items-center justify-between text-[11px] font-semibold text-zinc-300 shrink-0">
             <span>Inspecteur</span>
-            {selectedObjects.length > 1 ? (
+            {inspectedMaterial ? (
+              <span className="text-[10px] font-normal text-sky-300">Matériau</span>
+            ) : selectedObjects.length > 1 ? (
               <span className="text-[10px] font-normal text-blue-300">
                 {selectedObjects.length} sélectionnés
               </span>
@@ -5505,22 +10008,15 @@ export default function App() {
           </div>
 
           <div className="flex-1 overflow-y-auto p-2.5">
-            <MaterialLibraryPanel
-              materials={materialAssets}
-              textures={textures}
-              selectedMaterialId={selectedMaterialId}
-              assignableSelectionCount={assignableSelectionCount}
-              onSelect={setSelectedMaterialId}
-              onCreate={handleCreateMaterialAsset}
-              onUpdate={handleUpdateMaterialAsset}
-              onDelete={handleDeleteMaterialAsset}
-              onAssign={handleAssignMaterialAssetToSelection}
-            />
             <InspectorPanel
               selectedObject={selectedObject}
               selectedObjects={selectedObjects}
               allObjects={objects}
               textures={textures}
+              materials={materialAssets}
+              inspectedMaterial={inspectedMaterial}
+              assignableSelectionCount={assignableSelectionCount}
+              draggingAssetKind={draggingAssetKind}
               sculptTool={sculptTool}
               sculptRadius={sculptRadius}
               sculptStrength={sculptStrength}
@@ -5552,6 +10048,14 @@ export default function App() {
                   selectedObject?.id
                 )
               }
+              onSelectMaterialAsset={(id) => setSelectedMaterialId(id)}
+              onUpdateMaterialAsset={handleUpdateMaterialAsset}
+              onDeleteMaterialAsset={handleDeleteMaterialAsset}
+              onAssignMaterialAssetToSelection={(matId) =>
+                handleAssignMaterialAssetToSelection(matId)
+              }
+              onAssignMaterialAssetToObject={handleAssignMaterialAssetToObject}
+              onDetachMaterialAssetFromObject={handleDetachMaterialAssetFromObject}
               onTerrainGenerate={handleTerrainGenerate}
               onTerrainFlatten={handleTerrainFlatten}
               onTerrainFlattenToHeight={handleTerrainFlattenToHeight}
@@ -5604,9 +10108,21 @@ export default function App() {
               onAutoFitBoxCollider={handleAutoFitBoxCollider}
               onRemoveComponent={handleRemoveComponent}
               onToggleEditCollider={handleToggleEditCollider}
+              editModeActive={editModeActive}
+              editTargetGoId={editTargetGoId}
+              editSelectionMode={editSelectionMode}
+              editStats={editStats}
+              editSelectionCenter={editSelectionCenter}
+              onToggleEditMode={toggleEditMode}
+              onEditSelectionModeChange={setEditSelectionModeHandler}
+              onEditSelectionCenterChange={handleEditSelectionCenterChange}
+              onEditAction={handleEditAction}
+              onEditUvUnwrap={handleEditUvUnwrap}
+              onEditMarkSeam={handleEditMarkSeam}
             />
           </div>
         </aside>
+        )}
       </div>
 
       {/* EXPORT MODAL */}

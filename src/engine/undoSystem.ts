@@ -19,7 +19,13 @@ export interface UndoMeshMatSlotState {
 
 export interface UndoMeshState {
   mesh: THREE.Mesh;
+  originalMaterial: THREE.Material | THREE.Material[];
   slots: UndoMeshMatSlotState[];
+}
+
+export interface UndoMeshGeomState {
+  mesh: THREE.Mesh;
+  geometry: THREE.BufferGeometry;
 }
 
 export interface UndoTerrainState {
@@ -44,6 +50,7 @@ export interface UndoObjectState {
   components: EngineComponent[];
   meta: GameObjectData['meta'];
   meshMaterials?: UndoMeshState[];
+  meshGeometries?: UndoMeshGeomState[];
   lightProps?: { colorHex: number; intensity: number };
   camProps?: { fov: number };
   terrainState?: UndoTerrainState;
@@ -56,6 +63,8 @@ export interface UndoSnapshot {
   selectedId: number | null;
   hasTerrainHeights: boolean;
   hasTerrainSplat: boolean;
+  hasMeshGeometry: boolean;
+  editModePolyMesh?: unknown;
   items: UndoObjectState[];
 }
 
@@ -67,9 +76,12 @@ export function captureUndoSnapshot(params: {
   selectedId: number | null;
   includeTerrainHeights?: boolean;
   includeTerrainSplat?: boolean;
+  includeMeshGeometry?: boolean;
+  editModePolyMesh?: unknown;
 }): UndoSnapshot {
   const includeHeights = Boolean(params.includeTerrainHeights);
   const includeSplat = Boolean(params.includeTerrainSplat);
+  const includeGeom = Boolean(params.includeMeshGeometry);
 
   const items: UndoObjectState[] = params.gameObjects.map((go) => {
     const item: UndoObjectState = {
@@ -86,8 +98,9 @@ export function captureUndoSnapshot(params: {
       meta: { ...go.meta },
     };
 
-    if (go.type === 'mesh' || (go.type === 'model' && !go.parentId)) {
+    if (go.type === 'mesh' || go.type === 'model') {
       const meshMaterials: UndoMeshState[] = [];
+      const meshGeometries: UndoMeshGeomState[] = [];
       go.object3D.traverse((c) => {
         if (c instanceof THREE.Mesh && !c.userData?.editorOnly && c.material) {
           const mats = Array.isArray(c.material) ? c.material : [c.material];
@@ -104,10 +117,16 @@ export function captureUndoSnapshot(params: {
               textureName: (std.userData?.textureName as string | undefined) ?? null,
             };
           });
-          meshMaterials.push({ mesh: c, slots });
+          meshMaterials.push({ mesh: c, originalMaterial: c.material, slots });
+          if (includeGeom && c.geometry) {
+            meshGeometries.push({ mesh: c, geometry: c.geometry.clone() });
+          }
         }
       });
       item.meshMaterials = meshMaterials;
+      if (includeGeom && meshGeometries.length > 0) {
+        item.meshGeometries = meshGeometries;
+      }
     } else if (go.type === 'light' && go.object3D instanceof THREE.DirectionalLight) {
       item.lightProps = {
         colorHex: go.object3D.color.getHex(),
@@ -165,6 +184,8 @@ export function captureUndoSnapshot(params: {
     selectedId: params.selectedId,
     hasTerrainHeights: includeHeights,
     hasTerrainSplat: includeSplat,
+    hasMeshGeometry: includeGeom,
+    editModePolyMesh: params.editModePolyMesh,
     items,
   };
 }
@@ -201,8 +222,15 @@ export function restoreUndoSnapshot(params: {
     obj.visible = item.active;
     obj.userData.gameObjectId = item.id;
 
+    if (item.meshGeometries) {
+      for (const gEntry of item.meshGeometries) {
+        gEntry.mesh.geometry = gEntry.geometry.clone();
+      }
+    }
+
     if (item.meshMaterials) {
       for (const mEntry of item.meshMaterials) {
+        mEntry.mesh.material = mEntry.originalMaterial;
         const curMats = Array.isArray(mEntry.mesh.material)
           ? mEntry.mesh.material
           : [mEntry.mesh.material];

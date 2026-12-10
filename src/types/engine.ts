@@ -182,7 +182,65 @@ export interface VolumeProfileComponent {
   profile: VolumeProfileSettings;
 }
 
-export type EngineComponent = ColliderComponent | VolumeProfileComponent;
+export type CarForwardAxis = '+z' | '-z' | '+x' | '-x';
+export type CarDriveType = 'awd' | 'fwd' | 'rwd';
+
+export interface WheelColliderSettings {
+  radius: number;
+  suspensionDistance: number;
+  springStrength: number;
+  damperStrength: number;
+  targetPosition: number;
+  forwardFriction: number;
+  sidewaysFriction: number;
+  wheelMass: number;
+}
+
+export interface CarControllerComponent {
+  id: string;
+  kind: 'car_controller';
+  category: 'physics';
+  enabled: boolean;
+  frontLeftWheelId: number | null;
+  frontRightWheelId: number | null;
+  rearLeftWheelId: number | null;
+  rearRightWheelId: number | null;
+  motorTorque: number;
+  brakeTorque: number;
+  maxSpeedKmh: number;
+  maxSteerAngle: number;
+  driveType: CarDriveType;
+  forwardAxis: CarForwardAxis;
+  mass: number;
+  downforce: number;
+  wheelSettings: WheelColliderSettings;
+}
+
+export interface CameraTpsComponent {
+  id: string;
+  kind: 'camera_tps';
+  category: 'camera';
+  enabled: boolean;
+  targetGoId: number | null;
+  distance: number;
+  height: number;
+  sideOffset: number;
+  lookAtHeight: number;
+  pitchAngle: number;
+  positionDamping: number;
+  rotationDamping: number;
+  followTargetRotation: boolean;
+  allowMouseOrbit: boolean;
+  autoRecenter: boolean;
+  collisionAvoidance: boolean;
+  dynamicFovBoost: number;
+}
+
+export type EngineComponent =
+  | ColliderComponent
+  | VolumeProfileComponent
+  | CarControllerComponent
+  | CameraTpsComponent;
 
 /* ------------------------------------------------------------------ */
 /* Lumière directionnelle (Soleil)                                     */
@@ -305,6 +363,7 @@ export interface MaterialAsset {
 export type DraggedAssetPayload =
   | { kind: 'model'; id: string; selectedIds?: string[] }
   | { kind: 'texture'; id: string; selectedIds?: string[] }
+  | { kind: 'material'; id: string; selectedIds?: string[] }
   | { kind: 'folder'; id: string; selectedIds?: string[] };
 
 export interface ConsoleLogEntry {

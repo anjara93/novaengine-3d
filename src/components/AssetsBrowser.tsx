@@ -7,12 +7,15 @@ import {
   ImagePlus,
   Package,
   Pencil,
+  Plus,
   Trash2,
   X,
 } from 'lucide-react';
+import { MaterialSpherePreview } from './MaterialSpherePreview';
 import type {
   AssetFolder,
   DraggedAssetPayload,
+  MaterialAsset,
   ModelAsset,
   TextureAsset,
 } from '../types/engine';
@@ -23,8 +26,10 @@ interface AssetsBrowserProps {
   folders: AssetFolder[];
   models: ModelAsset[];
   textures: TextureAsset[];
+  materials: MaterialAsset[];
   currentFolderId: string | null;
   selectedAssetIds: string[];
+  inspectedMaterialId: string | null;
   onSelectAssets: (ids: string[]) => void;
   onDeleteSelectedAssets: () => void;
   onNavigateFolder: (folderId: string | null) => void;
@@ -36,17 +41,22 @@ interface AssetsBrowserProps {
   onDragAssetEnd: () => void;
   onImportModels: (files: FileList | File[], folderId: string | null) => void;
   onImportTextures: (files: FileList | File[], folderId: string | null) => void;
+  onCreateMaterial: (folderId: string | null) => void;
+  onSelectMaterial: (id: string) => void;
   onTextureClick: (tex: TextureAsset) => void;
   onDeleteModelAsset: (id: string) => void;
   onDeleteTextureAsset: (id: string) => void;
+  onDeleteMaterialAsset: (id: string) => void;
 }
 
 export function AssetsBrowser({
   folders,
   models,
   textures,
+  materials,
   currentFolderId,
   selectedAssetIds,
+  inspectedMaterialId,
   onSelectAssets,
   onDeleteSelectedAssets,
   onNavigateFolder,
@@ -58,9 +68,12 @@ export function AssetsBrowser({
   onDragAssetEnd,
   onImportModels,
   onImportTextures,
+  onCreateMaterial,
+  onSelectMaterial,
   onTextureClick,
   onDeleteModelAsset,
   onDeleteTextureAsset,
+  onDeleteMaterialAsset,
 }: AssetsBrowserProps) {
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('Nouveau dossier');
@@ -105,11 +118,13 @@ export function AssetsBrowser({
   }
 
   const childFolders = folders.filter((f) => f.parentId === currentFolderId);
+  const visibleMaterials = materials.filter((m) => (m.folderId ?? null) === currentFolderId);
   const visibleModels = models.filter((m) => m.folderId === currentFolderId);
   const visibleTextures = textures.filter((t) => t.folderId === currentFolderId);
 
   const orderedVisibleIds = [
     ...childFolders.map((f) => f.id),
+    ...visibleMaterials.map((m) => m.id),
     ...visibleModels.map((m) => m.id),
     ...visibleTextures.map((t) => t.id),
   ];
@@ -147,9 +162,10 @@ export function AssetsBrowser({
 
   const countFolderItems = (folderId: string): number => {
     const subFolders = folders.filter((f) => f.parentId === folderId).length;
+    const subMaterials = materials.filter((m) => (m.folderId ?? null) === folderId).length;
     const subModels = models.filter((m) => m.folderId === folderId).length;
     const subTextures = textures.filter((t) => t.folderId === folderId).length;
-    return subFolders + subModels + subTextures;
+    return subFolders + subMaterials + subModels + subTextures;
   };
 
   const handleConfirmCreateFolder = () => {
@@ -195,7 +211,10 @@ export function AssetsBrowser({
   };
 
   const isEmpty =
-    childFolders.length === 0 && visibleModels.length === 0 && visibleTextures.length === 0;
+    childFolders.length === 0 &&
+    visibleMaterials.length === 0 &&
+    visibleModels.length === 0 &&
+    visibleTextures.length === 0;
 
   return (
     <div
@@ -357,6 +376,16 @@ export function AssetsBrowser({
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={() => onCreateMaterial(currentFolderId)}
+            title="Créer un nouveau Matériau dans ce dossier"
+            className="px-2 py-0.5 rounded border bg-[#212b3a] border-sky-500/45 hover:bg-[#2a384d] text-[10.5px] text-sky-200 flex items-center gap-1 cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-3 h-3 text-sky-400" />
+            <span>Matériau</span>
+          </button>
+
           <label className="px-2 py-0.5 rounded border bg-[#262a31] border-[#3a3f4a] hover:bg-[#313640] text-[10.5px] text-zinc-200 flex items-center gap-1 cursor-pointer whitespace-nowrap">
             <Package className="w-3 h-3 text-indigo-400" />
             <span>FBX / OBJ</span>
@@ -398,7 +427,7 @@ export function AssetsBrowser({
           <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs gap-1.5">
             <span>Dossier vide</span>
             <span className="text-[11px] text-zinc-600">
-              Importez des fichiers .FBX, .OBJ ou Textures ici, puis glissez-les vers la scène 3D.
+              Créez un Matériau ou importez des fichiers .FBX, .OBJ ou Textures ici, puis glissez-les vers la scène 3D.
             </span>
           </div>
         ) : (
@@ -499,6 +528,59 @@ export function AssetsBrowser({
                   <div className="text-[9.5px] text-zinc-500 font-mono-num">
                     {itemCount} élément{itemCount > 1 ? 's' : ''}
                   </div>
+                </div>
+              );
+            })}
+
+            {/* Unity-style Spherical Material Assets */}
+            {visibleMaterials.map((mat) => {
+              const isSelected =
+                selectedAssetIds.includes(mat.id) || inspectedMaterialId === mat.id;
+              const resolvedTex = mat.textureId
+                ? textures.find((t) => t.id === mat.textureId)
+                : mat.textureName
+                  ? textures.find((t) => t.name === mat.textureName)
+                  : undefined;
+              return (
+                <div
+                  key={mat.id}
+                  draggable
+                  onClick={(e) => {
+                    handleItemSelect(e, mat.id);
+                    onSelectMaterial(mat.id);
+                  }}
+                  onDragStart={(e) => startInternalDrag(e, { kind: 'material', id: mat.id })}
+                  onDragEnd={onDragAssetEnd}
+                  title={`Cliquer pour éditer "${mat.name}" dans l'Inspecteur · Glisser sur un objet 3D pour l'assigner`}
+                  className={`group relative w-24 border rounded p-1.5 flex flex-col items-center gap-1 cursor-grab active:cursor-grabbing transition-colors ${
+                    isSelected
+                      ? 'bg-[#21334d] border-sky-400 ring-1 ring-sky-400/60'
+                      : 'bg-[#17191d] border-[#2f333b] hover:border-sky-500'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteMaterialAsset(mat.id);
+                    }}
+                    title="Supprimer le matériau"
+                    className="hidden group-hover:block absolute top-1 right-1 p-0.5 rounded bg-[#121316]/90 text-zinc-400 hover:text-red-400 cursor-pointer z-10"
+                  >
+                    <Trash2 className="w-2.5 h-2.5" />
+                  </button>
+
+                  <div className="w-14 h-12 rounded bg-[#121316]/70 flex items-center justify-center">
+                    <MaterialSpherePreview
+                      material={mat}
+                      textureUrl={resolvedTex?.url ?? null}
+                      size={40}
+                    />
+                  </div>
+                  <div className="text-[10.5px] text-zinc-200 font-medium truncate w-full text-center">
+                    {mat.name}
+                  </div>
+                  <div className="text-[9.5px] text-sky-400/80">Matériau</div>
                 </div>
               );
             })}
